@@ -5,10 +5,20 @@ A P.A.P.E.R (Platform for Asset Pricing Experimentation and Research) project.
 Initialized on: 2025-31-01
 P.A.P.E.R Tools Version: 0.1.0
 
-Replication of: "Empirical Asset Pricing via Machine Learning" (2021) by Shihao Gu, Bryan T. Kelly, and Dacheng Xiu
+Inspired by: "Empirical Asset Pricing via Machine Learning" (2020) by Shihao Gu, Bryan T. Kelly, and Dacheng Xiu.
+
+This project is **inspired by** the paper and uses its public datashare; it is **not a replication**, and its numbers are not expected to match the paper's. Known differences:
+
+- **Rolling, not expanding, window.** Each window has a fixed 18-year training and 12-year validation period that rolls forward one year at a time; the paper uses an expanding training sample, refit once a year.
+- **Refit on the training sample only.** Hyperparameters are selected on the validation period and the model is then refit on the training period only (the neural network trains on the training period and uses validation for early stopping, keeping the best epoch).
+- **Model set and grids.** Only the models and hyperparameter grids listed in `configs/models-config.yaml` are run; they are a subset of the paper's, with their own grids.
+- **Risk-free rate and portfolios.** The risk-free rate comes from the Welch and Goyal (2024) `tbl` series (`rf_frequency: monthly` in `configs/portfolio-config.yaml`); the long-short Sharpe ratio does not subtract it.
+- **R² reported.** `pooled_r2_oos` is the pooled out-of-sample R² over all test observations (the paper's statistic); `avg_monthly_r2_oos` is an average of monthly values.
+
+Outputs are **not committed** for this example: they need the GKX datashare (not redistributed here). Regenerate them by placing the data in `data/raw/` and running the three `paper execute` phases below.
 
 Full citation:
- Gu, Shihao and Kelly, Bryan T. and Xiu, Dacheng, Empirical Asset Pricing via Machine Learning (September 13, 2019). Chicago Booth Research Paper No. 18-04, 31st Australasian Finance and Banking Conference 2018, Yale ICF Working Paper No. 2018-09, Available at SSRN: https://ssrn.com/abstract=3159577 or http://dx.doi.org/10.2139/ssrn.3159577
+ Gu, Shihao and Kelly, Bryan T. and Xiu, Dacheng, Empirical Asset Pricing via Machine Learning, The Review of Financial Studies 33(5), 2020. Working-paper version (September 13, 2019): Chicago Booth Research Paper No. 18-04, 31st Australasian Finance and Banking Conference 2018, Yale ICF Working Paper No. 2018-09, Available at SSRN: https://ssrn.com/abstract=3159577 or http://dx.doi.org/10.2139/ssrn.3159577
 
 ## Project Structure
 

@@ -21,6 +21,7 @@ def make_minimal_cfg_dict():
                 "date_column": "date",
                 "return_column": "rf",
                 "date_format": "%Y-%m-%d",
+                "rf_frequency": "monthly",
             },
         },
         "portfolio_strategies": [
@@ -117,3 +118,38 @@ def test_value_weighting_dependency_check(tmp_path):
     p_good.write_text(yaml.dump(cfg))
     # This should now pass without raising an error
     assert isinstance(load_config(p_good), PortfolioConfig)
+
+
+def test_unknown_key_raises(tmp_path):
+    """Unknown keys are rejected at any nesting level."""
+    cfg = make_minimal_cfg_dict()
+    cfg["input_data"]["risk_free_dataset"]["rf_column"] = "rf"
+    p = tmp_path / "cfg.yaml"
+    p.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="rf_column"):
+        load_config(p)
+
+    cfg = make_minimal_cfg_dict()
+    cfg["metric"] = ["sharpe_ratio"]
+    p.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="metric"):
+        load_config(p)
+
+
+def test_rf_frequency_is_required(tmp_path):
+    """The risk-free convention must be explicit."""
+    cfg = make_minimal_cfg_dict()
+    del cfg["input_data"]["risk_free_dataset"]["rf_frequency"]
+    p = tmp_path / "cfg.yaml"
+    p.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="rf_frequency"):
+        load_config(p)
+
+
+def test_rf_units_validated(tmp_path):
+    cfg = make_minimal_cfg_dict()
+    cfg["input_data"]["risk_free_dataset"]["rf_units"] = "bps"
+    p = tmp_path / "cfg.yaml"
+    p.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="rf_units"):
+        load_config(p)

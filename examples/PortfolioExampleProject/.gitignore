@@ -56,6 +56,6 @@ Thumbs.db
 !/portfolios/results/.gitkeep
 
 # Logs (only this time we want to keep the logs)
-# /logs.log
+/logs.log
 # *.log
 # logs/

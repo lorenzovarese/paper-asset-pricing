@@ -58,6 +58,11 @@ class CSVLoader(DataConnector):
             raise ValueError(error_msg)
 
         if date_format is not None:
+            # A float date column (e.g. 199001.0) is cast to integer first,
+            # otherwise its string form would carry a trailing '.0'.
+            if df[self._date_col].dtype.is_float():
+                df = df.with_columns(pl.col(self._date_col).cast(pl.Int64))
+
             # Check the current dtype of the date column
             current_dtype = df[self._date_col].dtype
 
@@ -100,4 +105,15 @@ class CSVLoader(DataConnector):
                     "This often happens if the date format in the CSV does not match the 'date_column' format in your config. "
                     "Please check the date format in your CSV or configuration."
                 )
+
+        string_cols = [
+            name
+            for name, dtype in df.schema.items()
+            if dtype == pl.String and name not in (self._date_col, self._id_col)
+        ]
+        if string_cols:
+            logger.warning(
+                f"Columns loaded as String from '{self._path.name}': {string_cols}. "
+                "If they should be numeric, set 'schema_overrides' in the data config."
+            )
         return df

@@ -350,3 +350,194 @@ def test_manager_fails_on_unsupported_operation():
         match="Input tag 'fly_to_the_moon' found using 'operation' does not match any of the expected tags",
     ):
         DataConfig.model_validate(invalid_config_dict)
+
+
+# --- year-partitioned export file names ---
+
+
+def _two_year_export_manager(project_root, lazy: bool):
+    config = DataConfig.model_validate(
+        {
+            "ingestion": [
+                {
+                    "name": "panel",
+                    "format": "csv",
+                    "path": "f.csv",
+                    "date_column": {"date": "%Y-%m-%d"},
+                    "id_column": "permno",
+                }
+            ],
+            "export": [
+                {
+                    "dataset_name": "panel",
+                    "output_filename_base": "final",
+                    "format": "parquet",
+                    "partition_by": "year",
+                }
+            ],
+        }
+    )
+    manager = DataManager(config)
+    df = pl.DataFrame(
+        {
+            "date": ["2000-01-31", "2000-02-29", "2001-01-31"],
+            "permno": [1, 1, 1],
+            "x": [1.0, 2.0, 3.0],
+        }
+    ).with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
+    if lazy:
+        manager.lazy_datasets["panel"] = df.lazy()
+    else:
+        manager.datasets["panel"] = df
+    manager._ingestion_metadata["panel"] = {
+        "date_column": "date",
+        "id_column": "permno",
+    }
+    manager._project_root = project_root
+    return manager
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_export_partitioned_by_year_file_names(mock_project_root, lazy):
+    out = mock_project_root / "data" / "processed"
+    # stale outputs from an earlier run, including the buggy tuple-style name
+    (out / "final_1999.parquet").write_bytes(b"stale")
+    (out / "final_(2000,).parquet").write_bytes(b"stale")
+    # a different export sharing the prefix must NOT be touched
+    (out / "final_model_2000.parquet").write_bytes(b"other")
+
+    _two_year_export_manager(mock_project_root, lazy)._export_data()
+
+    names = sorted(p.name for p in out.glob("*.parquet"))
+    assert names == [
+        "final_2000.parquet",
+        "final_2001.parquet",
+        "final_model_2000.parquet",
+    ]
+    assert pl.read_parquet(out / "final_2000.parquet").height == 2
+    assert pl.read_parquet(out / "final_2001.parquet").height == 1
+
+
+def test_manager_passes_csv_options_to_loader(mock_project_root):
+    """CSV options from the config reach polars.read_csv."""
+    rows = ["date,permno,sparse"] + [f"20200131,{i}," for i in range(150)]
+    rows.append("20200131,150,2.5")
+    (mock_project_root / "data" / "raw" / "osap.csv").write_text("\n".join(rows) + "\n")
+    config = DataConfig.model_validate(
+        {
+            "ingestion": [
+                {
+                    "name": "osap",
+                    "format": "csv",
+                    "path": "osap.csv",
+                    "date_column": {"date": "%Y%m%d"},
+                    "id_column": "permno",
+                }
+            ],
+            "export": [
+                {
+                    "dataset_name": "osap",
+                    "output_filename_base": "o",
+                    "format": "parquet",
+                }
+            ],
+        }
+    )
+    manager = DataManager(config)
+    manager._project_root = mock_project_root
+    manager._ingest_data()
+    assert manager.datasets["osap"]["sparse"].dtype == pl.Float64
+
+
+# --- a lazy interaction output can feed a later step ---
+
+
+def test_lazy_interaction_output_feeds_later_step(caplog):
+    from datetime import date as _date
+
+    config = DataConfig.model_validate(
+        {
+            "ingestion": [
+                {
+                    "name": "panel",
+                    "format": "csv",
+                    "path": "f.csv",
+                    "date_column": {"date": "%Y-%m-%d"},
+                    "id_column": "permno",
+                }
+            ],
+            "wrangling_pipeline": [
+                {
+                    "operation": "create_macro_interactions",
+                    "dataset": "panel",
+                    "macro_columns": ["m"],
+                    "firm_columns": ["f"],
+                    "use_lazy_engine": True,
+                    "output_name": "inter",
+                },
+                {
+                    "operation": "dummy_generation",
+                    "dataset": "inter",
+                    "column_to_dummy": "cat",
+                    "output_name": "final",
+                },
+            ],
+            "export": [
+                {
+                    "dataset_name": "final",
+                    "output_filename_base": "o",
+                    "format": "parquet",
+                }
+            ],
+        }
+    )
+    manager = DataManager(config)
+    manager.datasets["panel"] = pl.DataFrame(
+        {
+            "date": [_date(2020, 1, 31), _date(2020, 1, 31)],
+            "permno": [1, 2],
+            "m": [0.5, 0.5],
+            "f": [2.0, 4.0],
+            "cat": ["a", "b"],
+        }
+    )
+    manager._ingestion_metadata["panel"] = {
+        "date_column": "date",
+        "id_column": "permno",
+    }
+    manager._wrangle_data()
+    out = manager.datasets["final"]
+    assert out["f_x_m"].to_list() == [1.0, 2.0]
+    assert out.height == 2
+    assert "materializing" in caplog.text
+
+
+# --- date column already typed as Date/Datetime ---
+
+
+@pytest.mark.parametrize("dtype", [pl.Date, pl.Datetime])
+def test_post_process_accepts_typed_date_column(dtype):
+    from datetime import datetime as _dt
+
+    config = DataConfig.model_validate(
+        {
+            "ingestion": [
+                {
+                    "name": "w",
+                    "format": "wrds",
+                    "query": "q",
+                    "date_column": {"date": "%Y-%m-%d"},
+                }
+            ],
+            "export": [
+                {"dataset_name": "w", "output_filename_base": "o", "format": "parquet"}
+            ],
+        }
+    )
+    manager = DataManager(config)
+    df = pl.DataFrame(
+        {"date": [_dt(2020, 1, 31), _dt(2020, 2, 29, 12, 30)], "permno": [1, 2]}
+    ).with_columns(pl.col("date").cast(dtype))
+    out = manager._post_process_loaded_df(df, "date", "permno", "%Y-%m-%d", "w")
+    assert out["date"].dtype == pl.Date
+    assert out["date"].dt.day().to_list() == [31, 29]

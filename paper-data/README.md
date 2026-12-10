@@ -4,7 +4,7 @@
 [![PyPI version](https://badge.fury.io/py/paper-data.svg)](https://badge.fury.io/py/paper-data)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/release/python-3110/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 `paper-data` is a core component of the P.A.P.E.R (Platform for Asset Pricing Experimentation and Research) monorepo. It provides a robust, flexible, and configuration-driven pipeline for ingesting raw financial and economic data, performing essential wrangling operations, and exporting clean, processed datasets ready for modeling and portfolio construction.
 
@@ -94,7 +94,7 @@ ingestion:
     path: "firm_synthetic.csv" # Path relative to ThesisExample/data/raw
     format: "csv"
     date_column: { "date": "%Y%m%d" }
-    firm_id_column: "permco"
+    id_column: "permco" # alias: firm_id_column
     to_lowercase_cols: true
 
   - name: "macro_data_raw"
@@ -223,23 +223,30 @@ ThesisExample/data/processed/
 
 ## ⚙️ Configuration Reference
 
-The `data-config.yaml` file is the heart of `paper-data`. Here's a breakdown of its main sections:
+The `data-config.yaml` file is the heart of `paper-data`. Here's a breakdown of its main sections. Unknown keys are a validation error (no silent typos).
+
+**Date convention.** The `date` on a row is the month in which the return is realized (end of month). Features on that row must be information available at the end of the previous month: produce them with a `lag` step (`periods: 1`) on everything except the date, id and return columns.
 
 ### `ingestion`
 
 A list of datasets to ingest. Each item defines a source:
 
 *   `name` (string, required): A unique identifier for the dataset within the pipeline.
-*   `format` (string, required): The ingestion format. Supports `"csv"`, `"google_sheet"`, `"wrds"`, `"google_drive"`.
+*   `format` (string, required): The ingestion format. Supports `"csv"`, `"google_sheet"`, `"wrds"`.
 *   **For `csv`**:
     *   `path` (string, required): Relative path to the raw data file (from `project_root/data/raw/`).
-*   **For `google_sheet` / `google_drive`**:
+    *   `infer_schema_length` (integer, optional, default: none): Rows used to infer column types. By default the **whole file** is scanned, so a column that is empty in the first rows, or integer-looking early and float later, is typed correctly (needed for large sparse files such as Open Source Asset Pricing).
+    *   `schema_overrides` (mapping, optional): Force column types by polars dtype name, e.g. `{ "ret": "Float64", "permno": "Int64" }`.
+    *   `null_values` (list, optional, default: `["", "NA", "NaN", "nan", "."]`): Strings read as null.
+    *   A float date column (e.g. `199001.0`) is parsed like the integer `199001`. Columns that still load as text (other than date and id) are listed in a warning in the log.
+*   **For `google_sheet`**:
     *   `url` (string, required): The full URL to the shareable resource.
 *   **For `wrds`**:
     *   `query` (string, required): The SQL query to execute.
 *   `date_column` (object, required): Specifies the date column and its format. E.g., `{ "date": "%Y%m%d" }`.
-*   `firm_id_column` (string, optional): The column name for the firm identifier (e.g., "permco").
+*   `id_column` (string, optional): The column name for the firm identifier (e.g., "permco"). `firm_id_column` is accepted as an alias (give only one of the two). Leave it unset for time-series data such as macro series; when set, lags are computed within each firm.
 *   `to_lowercase_cols` (boolean, optional, default: `false`): Whether to convert all column names to lowercase.
+*   `ignore_thousands_separator` (boolean, optional, `google_sheet` only): Removes `,` separators; a column is converted to a number only if every value is numeric afterwards, and the date and id columns are never converted.
 
 ### `wrangling_pipeline`
 
@@ -253,7 +260,7 @@ A sequential list of operations to apply to your datasets.
 *   **`operation: "scale_to_range"`**
     *   `dataset` (string, required): The name of the dataset to scale.
     *   `range` (object, required): Defines the target `min` and `max`. E.g., `{ min: -1, max: 1 }`.
-    *   `cols_to_scale` (list, required): Numeric columns to apply min-max scaling to.
+    *   `cols_to_scale` (list, required): Numeric columns to apply min-max scaling to. A non-numeric column is an error (use `schema_overrides` for CSV inputs).
     *   `output_name` (string, required): The name for the resulting dataset.
 *   **`operation: "merge"`**
     *   `left_dataset` & `right_dataset` (string, required): Names of the datasets to merge.
@@ -267,6 +274,7 @@ A sequential list of operations to apply to your datasets.
     *   `drop_original_cols_after_lag` (boolean, optional): If `true`, original columns are dropped.
     *   `restore_names` (boolean, optional): If `true` and `drop_original_cols_after_lag` is `true`, renames lagged columns to their original names.
     *   `drop_generated_nans` (boolean, optional): If `true`, drops rows with NaNs introduced by lagging.
+    *   Lags are row shifts within each firm (`id_column`) in date order; the `(id, date)` pairs must be unique. A firm with a missing month gets its previous available observation as the lag.
     *   `output_name` (string, required): The name for the resulting dataset.
 *   **`operation: "create_macro_interactions"`**
     *   `dataset` (string, required): The dataset to use.
@@ -281,7 +289,9 @@ A list of processed datasets to export.
 *   `dataset_name` (string, required): The name of the dataset to export.
 *   `output_filename_base` (string, required): The base name for the output file(s).
 *   `format` (string, required): Currently supports `"parquet"`.
-*   `partition_by` (string, optional): How to partition the output. Supports `"year"` or `"none"`.
+*   `partition_by` (string, optional): How to partition the output. Supports `"year"` (files `<output_filename_base>_<YYYY>.parquet`; stale year files of the same base name from earlier runs are removed) or `"none"`.
+
+Any failing step stops the pipeline with an error (fail fast).
 
 ---
 
@@ -291,8 +301,8 @@ We welcome contributions to `paper-data`! If you have suggestions for new data c
 
 ---
 
-## 📄 License
+## License
 
-`paper-data` is distributed under the MIT License. See the `LICENSE` file for more information.
+`paper-data` is licensed under the Apache License, Version 2.0. See `LICENSE` and `NOTICE`. Releases up to 0.1.2 were distributed under the MIT License and remain available under those terms.
 
 ---

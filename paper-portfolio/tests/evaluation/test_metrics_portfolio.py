@@ -59,3 +59,19 @@ def test_cumulative_return_empty():
     out = cumulative_return(empty)
     assert isinstance(out, pl.Series)
     assert out.is_empty()
+
+
+def test_sharpe_ratio_without_risk_free_does_not_subtract():
+    """With risk_free=None (zero-cost long-short) nothing is subtracted."""
+    rets = pl.Series("r", [0.01, 0.02, -0.005, 0.015])
+    expected = rets.mean() / rets.std() * np.sqrt(12)  # type: ignore[operator]
+    assert annualized_sharpe_ratio(rets) == pytest.approx(expected)
+
+
+def test_sharpe_ratio_uses_monthly_risk_free_as_is():
+    """The risk-free series is already monthly; it is not divided by 12 again."""
+    rets = pl.Series("r", [0.01, 0.02, -0.005, 0.015])
+    rf = pl.Series("rf", [0.004, 0.004, 0.004, 0.004])
+    excess = rets - rf
+    expected = excess.mean() / excess.std() * np.sqrt(12)  # type: ignore[operator]
+    assert annualized_sharpe_ratio(rets, rf) == pytest.approx(expected)

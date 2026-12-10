@@ -29,12 +29,12 @@ This guide assumes you have cloned the `paper-asset-pricing` monorepo and have s
 
 This example uses pre-computed prediction files and supplementary datasets to focus on the portfolio construction capabilities. The necessary data is already included in the project's `portfolios/` directory. No data generation or modeling steps are required.
 
--   **Model Predictions:** The `portfolios/predictions/` directory should contain the out-of-sample prediction files from the models you wish to test. For this example, we use:
+-   **Model Predictions:** The `portfolios/predictions/` directory should contain the out-of-sample prediction files from the models you wish to test. For this example, we use the following files, produced by an earlier run of the Gu, Kelly and Xiu-style models on 500 stocks per month (they cannot be regenerated from this repository, because the GKX datashare is not redistributed):
     -   `pls_full_tuned_predictions.parquet`
     -   `pcr_full_tuned_predictions.parquet`
     -   `rf_full_tuned_predictions.parquet`
 -   **Additional Datasets:** The `portfolios/additional_datasets/` directory must contain any other files required by the configuration, such as:
-    -   `risk_free.csv`: For calculating risk-adjusted returns.
+    -   `risk_free.csv`: Annualized 3-month Treasury bill rate in decimal (FRED series [TB3MS](https://fred.stlouisfed.org/series/TB3MS) divided by 100, dated at month end, December 1991 to December 2025; `rf_frequency: annual` in the config), converted to monthly rates at load time.
     -   `benchmark_stock_dec1989_dec2021.csv`: For plotting a benchmark (e.g., S&P 500) against strategy performance.
 
 ### 2. Review the Portfolio Configuration
@@ -49,7 +49,7 @@ The heart of this example is the `configs/portfolios-config.yaml` file. It provi
     -   `EQ95`: A more conservative strategy that longs the 90th-95th percentile and shorts the 5th-10th percentile, designed to avoid the most extreme (and potentially volatile) assets.
     -   The file also includes commented-out examples (`VAL90`, `VAL95`) to show how value-weighted strategies would be configured.
 -   **Evaluation & Analytics:**
-    -   **Metrics:** Calculates key performance indicators like `sharpe_ratio`, `expected_shortfall`, and `cumulative_return`.
+    -   **Metrics:** Calculates key performance indicators like `sharpe_ratio` (long-short, no risk-free subtraction), `long_leg_sharpe_ratio` (long leg in excess of the risk-free rate), `expected_shortfall`, and `cumulative_return`.
     -   **Cross-Sectional Analysis:** Generates plots showing the performance of each prediction decile, providing a powerful diagnostic to confirm that higher predictions correlate with higher returns.
 
 You can review the full, annotated configuration file in the `configs/` directory to see the detailed setup.

@@ -177,6 +177,13 @@ def scale_to_range(
             f"Columns specified for scaling not found in DataFrame: {missing_cols}"
         )
 
+    non_numeric = {c: str(out[c].dtype) for c in cols if not out[c].dtype.is_numeric()}
+    if non_numeric:
+        raise ValueError(
+            f"Columns to scale must be numeric, got: {non_numeric}. "
+            "For CSV inputs, set 'schema_overrides' in the ingestion config."
+        )
+
     # Calculate the range span (target_max - target_min)
     target_range_span = target_max - target_min
     target_midpoint = (target_min + target_max) / 2.0
@@ -185,9 +192,8 @@ def scale_to_range(
 
     expressions = []
     for col in cols:
-        # Explicitly cast to Float64 to prevent arithmetic errors on string types.
-        # `strict=False` will turn uncastable values (e.g., non-numeric strings) into nulls.
-        col_expr = pl.col(col).cast(pl.Float64, strict=False)
+        # Columns are validated as numeric above; cast to Float64 for the arithmetic.
+        col_expr = pl.col(col).cast(pl.Float64)
 
         # Calculate min and max within each month group using the numeric expression
         min_val = col_expr.min().over(month_key_expr)

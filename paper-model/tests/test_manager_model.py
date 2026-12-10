@@ -89,9 +89,9 @@ class TestGetDataForWindow:
 
         # Create the dummy non-splitted file
         data_path = mock_project_root / "data" / "processed" / "test_data.parquet"
-        dummy_df = pl.DataFrame({"col1": [1.0], "col2": [2.0]}).with_columns(
-            pl.all().cast(pl.Float64)
-        )
+        dummy_df = pl.DataFrame(
+            {"date": [datetime(2020, 1, 31)], "id": [1], "col1": [1.0], "col2": [2.0]}
+        ).with_columns(pl.col("col1", "col2").cast(pl.Float64))
         dummy_df.write_parquet(data_path)
 
         # First call: should read from disk and cache
@@ -297,3 +297,259 @@ def test_run_rolling_window_evaluation(mock_get_data, sample_models_config_dict)
     # It should be called 12 times, once for each month in the test period (2021)
     assert mock_model_instance.predict.call_count == 12
     assert len(manager.all_evaluation_results["ols_model"]) == 12
+
+
+# --- only <dataset>_<YYYY>.parquet files are accepted ---
+
+
+def test_year_split_rejects_badly_named_files(tmp_path, sample_models_config_dict):
+    data_dir = tmp_path / "data" / "processed"
+    data_dir.mkdir(parents=True)
+    pl.DataFrame({"date": [datetime(2000, 1, 31)], "id": [1]}).write_parquet(
+        data_dir / "test_data_(2000,).parquet"
+    )
+    manager = ModelManager(ModelsConfig.model_validate(sample_models_config_dict))
+    manager._project_root = tmp_path
+    with pytest.raises(FileNotFoundError, match=r"test_data_\(2000,\)\.parquet"):
+        manager._get_all_data_columns_and_months()
+
+
+def test_year_split_ignores_files_of_other_datasets(
+    mock_project_root, sample_models_config_dict
+):
+    data_dir = mock_project_root / "data" / "processed"
+    pl.DataFrame({"date": [datetime(1990, 1, 31)], "other": [1]}).write_parquet(
+        data_dir / "test_data_extra_1990.parquet"
+    )
+    manager = ModelManager(ModelsConfig.model_validate(sample_models_config_dict))
+    manager._project_root = mock_project_root
+    columns, months = manager._get_all_data_columns_and_months()
+    assert "other" not in columns
+    assert min(months).year == 2020
+
+
+# --- month-end dates must not drop the last month of train/validation ---
+
+from paper_model.models.base import BaseModel as _PaperBaseModel  # noqa: E402
+
+
+class RecordingModel(_PaperBaseModel):
+    """Stub model that records what the manager hands it."""
+
+    calls: list = []
+
+    def train(self, train_data, validation_data=None):
+        RecordingModel.calls.append(
+            {
+                "train": train_data.clone(),
+                "validation": None
+                if validation_data is None
+                else validation_data.clone(),
+            }
+        )
+
+    def predict(self, data):
+        return pl.Series("pred", np.zeros(data.height))
+
+    def evaluate(self, y_true, y_pred):
+        return {}
+
+
+def _month_end_panel(n_months: int) -> pl.DataFrame:
+    month_ends = (
+        pl.date_range(
+            datetime(2020, 1, 1),
+            datetime(2020, n_months, 1),
+            "1mo",
+            eager=True,
+        )
+        .dt.month_end()
+        .alias("date")
+    )
+    rows = []
+    for d in month_ends:
+        for firm in (1, 2):
+            rows.append({"date": d, "id": firm, "feature": float(firm), "ret": 0.01})
+    return pl.DataFrame(rows)
+
+
+@pytest.mark.parametrize("splitted", ["year", "none"])
+def test_window_uses_full_months_with_month_end_dates(
+    tmp_path, monkeypatch, sample_models_config_dict, splitted
+):
+    data_dir = tmp_path / "data" / "processed"
+    data_dir.mkdir(parents=True)
+    panel = _month_end_panel(6)
+    if splitted == "year":
+        panel.write_parquet(data_dir / "test_data_2020.parquet")
+    else:
+        # unsorted on disk to also exercise the non-split sort
+        panel.reverse().write_parquet(data_dir / "test_data.parquet")
+
+    cfg = sample_models_config_dict
+    cfg["input_data"]["splitted"] = splitted
+    cfg["evaluation"].update(
+        {"train_month": 3, "validation_month": 2, "testing_month": 1, "step_month": 1}
+    )
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", RecordingModel)
+    RecordingModel.calls = []
+
+    ModelManager(ModelsConfig.model_validate(cfg)).run(tmp_path)
+
+    assert len(RecordingModel.calls) == 1
+    call = RecordingModel.calls[0]
+    assert call["train"]["date"].n_unique() == 3
+    assert call["validation"]["date"].n_unique() == 2
+    assert call["train"]["date"].is_sorted()
+
+
+# --- fail fast ---
+
+
+class FailingModel(RecordingModel):
+    def train(self, train_data, validation_data=None):
+        raise RuntimeError("boom")
+
+
+class NoPredictionModel(RecordingModel):
+    def predict(self, data):
+        return pl.Series("pred", [None] * data.height, dtype=pl.Float64)
+
+
+def _h3_config(cfg):
+    cfg["evaluation"].update(
+        {"train_month": 3, "validation_month": 0, "testing_month": 1, "step_month": 1}
+    )
+    return ModelsConfig.model_validate(cfg)
+
+
+def _write_panel(tmp_path, n_months=6):
+    data_dir = tmp_path / "data" / "processed"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    _month_end_panel(n_months).write_parquet(data_dir / "test_data_2020.parquet")
+
+
+def test_run_raises_when_a_model_fails(
+    tmp_path, monkeypatch, sample_models_config_dict
+):
+    _write_panel(tmp_path)
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", FailingModel)
+    manager = ModelManager(_h3_config(sample_models_config_dict))
+    with pytest.raises(RuntimeError, match="ols_model.*2020-01") as exc_info:
+        manager.run(tmp_path)
+    assert str(exc_info.value.__cause__) == "boom"
+
+
+def test_run_raises_when_not_enough_months(
+    tmp_path, monkeypatch, sample_models_config_dict
+):
+    _write_panel(tmp_path, n_months=3)
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", RecordingModel)
+    with pytest.raises(ValueError, match="Not enough data"):
+        ModelManager(_h3_config(sample_models_config_dict)).run(tmp_path)
+
+
+def test_run_raises_on_empty_window(tmp_path, monkeypatch, sample_models_config_dict):
+    _write_panel(tmp_path)
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", RecordingModel)
+    manager = ModelManager(_h3_config(sample_models_config_dict))
+    monkeypatch.setattr(
+        manager,
+        "_get_data_for_window",
+        lambda s, e: pl.DataFrame(schema={"date": pl.Date}),
+    )
+    with pytest.raises(ValueError, match="no data"):
+        manager.run(tmp_path)
+
+
+def test_run_raises_when_saved_model_has_no_predictions(
+    tmp_path, monkeypatch, sample_models_config_dict
+):
+    _write_panel(tmp_path)
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", NoPredictionModel)
+    with pytest.raises(RuntimeError, match="produced no predictions"):
+        ModelManager(_h3_config(sample_models_config_dict)).run(tmp_path)
+
+
+# --- pooled out-of-sample R^2 ---
+
+
+class ConstantModel(RecordingModel):
+    def predict(self, data):
+        return pl.Series("pred", np.full(data.height, 0.005))
+
+
+def test_pooled_r2_oos_differs_from_monthly_average(
+    tmp_path, monkeypatch, sample_models_config_dict
+):
+    data_dir = tmp_path / "data" / "processed"
+    data_dir.mkdir(parents=True)
+    rows = []
+    for m in (1, 2, 3):
+        rows.append(
+            {"date": datetime(2020, m, 28), "id": 1, "feature": 1.0, "ret": 0.01}
+        )
+    test_rets = {4: [0.02, -0.01], 5: [0.03, 0.0, -0.04, 0.01, 0.002]}
+    for m, rets in test_rets.items():
+        for i, r in enumerate(rets):
+            rows.append(
+                {"date": datetime(2020, m, 28), "id": i, "feature": 1.0, "ret": r}
+            )
+    pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+        data_dir / "test_data_2020.parquet"
+    )
+    cfg = sample_models_config_dict
+    cfg["evaluation"].update(
+        {"train_month": 3, "validation_month": 0, "testing_month": 1, "step_month": 1}
+    )
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", ConstantModel)
+    ModelManager(ModelsConfig.model_validate(cfg)).run(tmp_path)
+
+    # float32 storage of the panel -> compare against float32-rounded values
+    y = np.concatenate(
+        [np.array(v, dtype=np.float32) for v in test_rets.values()]
+    ).astype(np.float64)
+    pooled = 1 - np.sum((y - 0.005) ** 2) / np.sum(y**2)
+    monthly = [
+        1
+        - np.sum((np.array(v, dtype=np.float32).astype(np.float64) - 0.005) ** 2)
+        / np.sum(np.array(v, dtype=np.float32).astype(np.float64) ** 2)
+        for v in test_rets.values()
+    ]
+
+    eval_dir = tmp_path / "models" / "evaluations"
+    summary = pl.read_parquet(eval_dir / "ols_model_summary.parquet")
+    assert summary["pooled_r2_oos"][0] == pytest.approx(pooled, rel=1e-6)
+    assert summary["n_test_obs"][0] == 7
+    assert summary["avg_monthly_r2_oos"][0] == pytest.approx(np.mean(monthly), rel=1e-6)
+    assert pooled != pytest.approx(np.mean(monthly), rel=1e-3)
+    report = (eval_dir / "ols_model_evaluation_report.txt").read_text()
+    assert "pooled_r2_oos" in report
+    assert "avg_monthly_r2_oos" in report
+
+
+def test_step_larger_than_testing_logs_warning(
+    tmp_path, monkeypatch, sample_models_config_dict, caplog
+):
+    """Gaps between test windows are allowed but announced."""
+    _write_panel(tmp_path, n_months=8)
+    cfg = sample_models_config_dict
+    cfg["evaluation"].update(
+        {"train_month": 3, "validation_month": 0, "testing_month": 1, "step_month": 2}
+    )
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", RecordingModel)
+    ModelManager(ModelsConfig.model_validate(cfg)).run(tmp_path)
+    assert "never tested" in caplog.text
+
+
+# --- duplicate (date, id) keys in a window ---
+
+
+def test_duplicate_date_id_keys_raise(tmp_path, monkeypatch, sample_models_config_dict):
+    data_dir = tmp_path / "data" / "processed"
+    data_dir.mkdir(parents=True)
+    panel = _month_end_panel(6)
+    pl.concat([panel, panel.head(1)]).write_parquet(data_dir / "test_data_2020.parquet")
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", RecordingModel)
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        ModelManager(_h3_config(sample_models_config_dict)).run(tmp_path)

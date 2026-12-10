@@ -1,0 +1,15 @@
+--- Model Evaluation Report: ols_huber_adaptive ---
+Generated on: 2026-12-10 22:46:59,812
+
+Metrics:
+  pooled_r2_oos: -0.0221
+  n_test_obs: 928.0000
+  n_test_months: 216.0000
+  avg_monthly_mse: 0.0064
+  std_monthly_mse: 0.0090
+  avg_monthly_r2_oos: -0.0521
+  std_monthly_r2_oos: 0.4620
+  avg_monthly_r2_adj_oos: -0.9638
+  std_monthly_r2_adj_oos: 1.5288
+
+--- End of Report ---

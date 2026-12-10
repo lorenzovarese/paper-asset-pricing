@@ -1,3 +1,5 @@
+import copy
+
 import polars as pl
 import numpy as np
 import logging
@@ -9,7 +11,7 @@ from torch.utils.data import TensorDataset, DataLoader
 
 from sklearn.preprocessing import StandardScaler  # type: ignore[import-untyped]
 
-from .base import BaseModel
+from .base import BaseModel, predict_by_position
 from ..evaluation.metrics import r2_out_of_sample
 
 logger = logging.getLogger(__name__)
@@ -117,6 +119,9 @@ class TorchModel(BaseModel[List[FeedForwardNN]]):
         optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate)
         loss_fn = nn.MSELoss()
         early_stopper = EarlyStopper(patience=self.config["patience"])
+        best_val_loss = float("inf")
+        best_epoch = -1
+        best_state: Optional[Dict[str, torch.Tensor]] = None
 
         for epoch in range(self.config["epochs"]):
             net.train()
@@ -133,23 +138,43 @@ class TorchModel(BaseModel[List[FeedForwardNN]]):
                 total_loss.backward()
                 optimizer.step()
 
-            net.eval()
-            val_loss = 0
-            with torch.no_grad():
-                for X_val_batch, y_val_batch in val_loader:
-                    X_val_batch, y_val_batch = (
-                        X_val_batch.to(self.device),
-                        y_val_batch.to(self.device),
-                    )
-                    y_val_pred = net(X_val_batch)
-                    val_loss += loss_fn(y_val_pred, y_val_batch).item()
-            avg_val_loss = val_loss / len(val_loader)
+            avg_val_loss = self._validation_loss(net, val_loader, loss_fn)
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                best_epoch = epoch
+                best_state = copy.deepcopy(net.state_dict())
             if early_stopper.early_stop(avg_val_loss):
                 logger.info(
                     f"Early stopping triggered at epoch {epoch + 1} for ensemble member {ensemble_member_idx + 1}."
                 )
                 break
+
+        if best_state is not None:
+            net.load_state_dict(best_state)
+            logger.debug(
+                f"Restored weights from best epoch {best_epoch + 1} "
+                f"(validation loss {best_val_loss:.6g})."
+            )
+        net.eval()
         return net
+
+    def _validation_loss(
+        self, net: nn.Module, val_loader: DataLoader, loss_fn: nn.Module
+    ) -> float:
+        """Mean validation loss per sample (batch losses weighted by batch size)."""
+        net.eval()
+        total_loss = 0.0
+        total_n = 0
+        with torch.no_grad():
+            for X_val_batch, y_val_batch in val_loader:
+                X_val_batch, y_val_batch = (
+                    X_val_batch.to(self.device),
+                    y_val_batch.to(self.device),
+                )
+                n = X_val_batch.shape[0]
+                total_loss += loss_fn(net(X_val_batch), y_val_batch).item() * n
+                total_n += n
+        return total_loss / total_n
 
     def train(
         self, train_data: pl.DataFrame, validation_data: Optional[pl.DataFrame] = None
@@ -157,6 +182,10 @@ class TorchModel(BaseModel[List[FeedForwardNN]]):
         """
         Orchestrates the training process, including data preparation and hyperparameter tuning.
         """
+        # Never let a previous window's ensemble or scaler survive a failed train.
+        self.model = None
+        self.scaler = StandardScaler()
+
         if validation_data is None or validation_data.is_empty():
             raise ValueError(
                 f"Neural network model '{self.name}' requires a validation set for early stopping."
@@ -168,10 +197,12 @@ class TorchModel(BaseModel[List[FeedForwardNN]]):
         clean_val_data = validation_data.drop_nulls(subset=required_cols)
 
         if clean_train_data.is_empty() or clean_val_data.is_empty():
-            logger.warning(
-                f"[{self.name}] Skipped training: not enough clean data in training or validation set."
+            self.model = None
+            raise ValueError(
+                f"[{self.name}] Cannot train: no clean rows in the "
+                f"{'training' if clean_train_data.is_empty() else 'validation'} set "
+                f"after dropping nulls from required columns."
             )
-            return
 
         X_train_raw = clean_train_data.select(self.feature_cols).to_numpy()
         y_train_np = clean_train_data.select(self.target_col).to_numpy().ravel()
@@ -286,39 +317,22 @@ class TorchModel(BaseModel[List[FeedForwardNN]]):
                 dtype=pl.Float64,
             )
 
-        data_for_prediction = data.drop_nulls(subset=self.feature_cols)
-        if data_for_prediction.is_empty():
-            return pl.Series(
-                name=f"{self.target_col}_predicted",
-                values=[None] * len(data),
-                dtype=pl.Float64,
-            )
+        def _predict_rows(rows: pl.DataFrame) -> np.ndarray:
+            X_raw = rows.select(self.feature_cols).to_numpy()
+            X_scaled = self.scaler.transform(X_raw)
+            X_tensor = torch.tensor(X_scaled, dtype=torch.float32).to(self.device)
+            with torch.no_grad():
+                for net in models_to_use:
+                    net.eval()
+                    net.to(self.device)
+                all_preds = [
+                    net(X_tensor).cpu().numpy().ravel() for net in models_to_use
+                ]
+            return np.mean(all_preds, axis=0)
 
-        X_raw = data_for_prediction.select(self.feature_cols).to_numpy()
-        X_scaled = self.scaler.transform(X_raw)
-        X_tensor = torch.tensor(X_scaled, dtype=torch.float32).to(self.device)
-
-        with torch.no_grad():
-            for net in models_to_use:
-                net.eval()
-                net.to(self.device)
-            all_preds = [net(X_tensor).cpu().numpy().ravel() for net in models_to_use]
-
-        avg_preds = np.mean(all_preds, axis=0)
-
-        prediction_df = data_for_prediction.select(
-            [self.config["date_column"], self.config["id_column"]]
-        ).with_columns(pl.Series(name=f"{self.target_col}_predicted", values=avg_preds))
-
-        full_predictions = data.select(
-            [self.config["date_column"], self.config["id_column"]]
-        ).join(
-            prediction_df,
-            on=[self.config["date_column"], self.config["id_column"]],
-            how="left",
+        return predict_by_position(
+            data, self.feature_cols, f"{self.target_col}_predicted", _predict_rows
         )
-
-        return full_predictions.get_column(f"{self.target_col}_predicted")
 
     def evaluate(self, y_true: pl.Series, y_pred: pl.Series) -> Dict[str, Any]:
         raise NotImplementedError("Evaluation logic is handled by the ModelManager.")

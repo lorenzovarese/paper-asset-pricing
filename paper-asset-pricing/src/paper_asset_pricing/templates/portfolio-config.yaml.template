@@ -31,6 +31,10 @@
 #   date_column: "date"
 #   return_column: "rf"
 #   date_format: "%Y%m%d"
+#   rf_frequency: "monthly"     # REQUIRED: "monthly" or "annual" (annual is converted with (1+r)**(1/12)-1)
+#   rf_units: "decimal"         # optional: "decimal" (default, 0.004) or "percent" (0.4)
+# Note: 'sharpe_ratio' of the long-short portfolio does not subtract the risk-free rate;
+# 'long_leg_sharpe_ratio' reports the long leg in excess of the risk-free rate.
 
 # Optional: A market index for benchmark comparison in plots and reports.
 # market_benchmark:
@@ -41,12 +45,14 @@
 #   date_format: "%Y-%m-%d"
 
 # Optional: Market capitalization for value-weighting schemes.
-# company_values_weights:
+# company_value_weights:
 #   file_name: "company_values.csv"
 #   date_column: "date"
 #   id_column: "permno"
 #   value_weight_col: "mkt_cap"
 #   date_format: "%Y-%m-%d"
+#   observation_lag_months: 1   # Provide market cap observed at 'date'; it is applied to
+#                               # returns realized this many months later (default 1).
 
 # --- Analysis and Metrics ---
 # If true, generates plots showing the cumulative performance of each prediction decile.
@@ -67,6 +73,6 @@
 #    short_quantiles: [ 0.0, 0.1 ] # Go short the bottom 10% of predicted performers.
 #
 #  - name: "VAL_DECILE"
-#    weighting_scheme: "value" # Stocks are weighted by their market cap (requires 'company_values_weights').
+#    weighting_scheme: "value" # Stocks are weighted by their market cap (requires 'company_value_weights').
 #    long_quantiles: [ 0.9, 1.0 ]
 #    short_quantiles: [ 0.0, 0.1 ]

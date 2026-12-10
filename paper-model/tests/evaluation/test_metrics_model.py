@@ -47,3 +47,13 @@ def test_r2_adj_oos_with_adjustment():
         pytest.approx(r2_adj_out_of_sample(yt, yp, n_predictors=1), rel=1e-6)
         == adjusted
     )
+
+
+def test_r2_oos_casts_to_float64():
+    """Float32 inputs must not lose precision in the sums."""
+    yt = np.array([0.01, -0.02, 0.03], dtype=np.float32)
+    yp = np.array([0.0, 0.0, 0.01], dtype=np.float32)
+    expected = 1 - np.sum(
+        (yt.astype(np.float64) - yp.astype(np.float64)) ** 2
+    ) / np.sum(yt.astype(np.float64) ** 2)
+    assert r2_out_of_sample(yt, yp) == expected

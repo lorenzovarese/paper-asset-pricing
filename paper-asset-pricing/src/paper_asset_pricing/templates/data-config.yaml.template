@@ -6,6 +6,10 @@
 # 2. Define your data sources under 'ingestion'.
 # 3. Build your data transformation sequence under 'wrangling_pipeline'.
 # 4. Specify your final, analysis-ready datasets under 'export'.
+#
+# Date convention: the 'date' on a row is the month in which the return is
+# realized (end of month). Features on that row must be known at the end of the
+# previous month: lag them with a 'lag' step (periods: 1).
 # ---------------------------------------------------------------------------
 
 # --- Ingestion Section ---
@@ -15,7 +19,12 @@
 #    path: "my_file.csv"          # Path relative to the project's 'data/raw/' directory.
 #    format: "csv"
 #    date_column: { "date": "%Y%m%d" } # The date column and its format.
-#    firm_id_column: "permno"     # The column identifying each unique firm.
+#    id_column: "permno"          # The column identifying each unique firm (alias: firm_id_column).
+#                                 # Omit it for time-series data (e.g. macro). Unknown keys are an error.
+#    # Optional CSV options (useful for large, sparse files such as OSAP):
+#    # infer_schema_length: null    # rows used for type inference; null (default) = whole file
+#    # schema_overrides: { "ret": "Float64" }
+#    # null_values: [ "", "NA", "NaN", "nan", "." ]
 #
 #  - name: "my_macro_data"
 #    path: "macro_data.csv"

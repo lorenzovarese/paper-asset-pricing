@@ -8,6 +8,9 @@ from .evaluation import metrics, reporter
 
 logger = logging.getLogger(__name__)
 
+# Internal join key: the date truncated to the first day of its month.
+MONTH_KEY = "__month_key"
+
 
 class PortfolioManager:
     def __init__(self, config: PortfolioConfig):
@@ -17,7 +20,12 @@ class PortfolioManager:
     def _load_additional_dataset(
         self, project_root: Path, config: Any
     ) -> Optional[pl.DataFrame]:
-        """Helper function to load and parse an additional dataset (e.g., risk-free, benchmark)."""
+        """
+        Helper function to load and parse an additional dataset (e.g., risk-free, benchmark).
+
+        Returns None only when the dataset is not configured. A configured dataset that
+        is missing or cannot be parsed is an error (fail fast).
+        """
         if config is None:
             return None
 
@@ -25,8 +33,9 @@ class PortfolioManager:
             project_root / "portfolios" / "additional_datasets" / config.file_name
         )
         if not file_path.is_file():
-            logger.error(f"Additional dataset file not found at: {file_path}")
-            return None
+            raise FileNotFoundError(
+                f"Additional dataset file not found at: {file_path}"
+            )
 
         logger.info(f"Loading additional dataset from: {file_path}")
         try:
@@ -44,78 +53,168 @@ class PortfolioManager:
 
             return df
         except Exception as e:
-            logger.error(f"Failed to load or parse additional dataset {file_path}: {e}")
-            return None
+            raise ValueError(
+                f"Failed to load or parse additional dataset {file_path}: {e}"
+            ) from e
+
+    @staticmethod
+    def _normalize_risk_free(df: pl.DataFrame, conf: Any) -> pl.DataFrame:
+        """
+        Converts the 'risk_free_rate' column to a monthly decimal rate, once, at load
+        time. Downstream code uses it as-is (never divides by 12 again).
+        """
+        rf = pl.col("risk_free_rate").cast(pl.Float64)
+        if conf.rf_units == "percent":
+            rf = rf / 100
+        if conf.rf_frequency == "annual":
+            rf = (1 + rf).pow(1 / 12) - 1
+        logger.info(
+            f"Risk-free rate: {conf.rf_frequency} {conf.rf_units} -> monthly decimal."
+        )
+        return df.with_columns(rf.alias("risk_free_rate"))
+
+    @staticmethod
+    def _add_month_key(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
+        return df.with_columns(pl.col(date_col).dt.truncate("1mo").alias(MONTH_KEY))
+
+    @staticmethod
+    def _check_unique_keys(df: pl.DataFrame, keys: list, dataset: str) -> None:
+        dupes = df.filter(df.select(keys).is_duplicated())
+        if not dupes.is_empty():
+            examples = dupes.select(keys).unique().head(5).to_dicts()
+            raise ValueError(
+                f"Duplicate month keys {keys} in additional dataset '{dataset}' "
+                f"({dupes.height} rows). Examples: {examples}"
+            )
 
     def _load_and_merge_data(self, project_root: Path) -> Dict[str, pl.DataFrame]:
         """
         Loads prediction files and merges them with all required additional datasets.
-        This is the core of the new decoupled data loading strategy.
+
+        All joins are on a month key (``date`` truncated to the month start), so a
+        benchmark dated on the last trading day matches a prediction dated on the
+        calendar month end.
         """
         input_conf = self.config.input_data
+        pred_conf = input_conf.precomputed_prediction_files
+        pred_date_col, pred_id_col = pred_conf.date_column, pred_conf.id_column
         predictions_dir = project_root / "models" / "predictions"
 
         # Load all necessary additional datasets once
         risk_free_conf = input_conf.risk_free_dataset
-        risk_free_df = self._load_additional_dataset(project_root, risk_free_conf)
+        try:
+            risk_free_df = self._load_additional_dataset(project_root, risk_free_conf)
+        except FileNotFoundError as e:
+            raise FileNotFoundError(
+                f"Risk-free rate dataset could not be loaded: {e}"
+            ) from e
         if risk_free_df is None:
             raise FileNotFoundError("Risk-free rate dataset could not be loaded.")
-        risk_free_df = risk_free_df.rename(
-            {
-                risk_free_conf.date_column: "date",
-                risk_free_conf.return_column: "risk_free_rate",
-            }
-        ).select(["date", "risk_free_rate"])
+        risk_free_df = self._normalize_risk_free(
+            risk_free_df.rename(
+                {risk_free_conf.return_column: "risk_free_rate"}
+            ).select([risk_free_conf.date_column, "risk_free_rate"]),
+            risk_free_conf,
+        )
+        risk_free_df = self._add_month_key(
+            risk_free_df, risk_free_conf.date_column
+        ).select([MONTH_KEY, "risk_free_rate"])
+        self._check_unique_keys(risk_free_df, [MONTH_KEY], risk_free_conf.file_name)
 
         value_weights_df = None
         if input_conf.company_value_weights:
             vw_conf = input_conf.company_value_weights
             value_weights_df = self._load_additional_dataset(project_root, vw_conf)
             if value_weights_df is not None:
-                value_weights_df = value_weights_df.rename(
-                    {
-                        vw_conf.date_column: "date",
-                        vw_conf.id_column: "permno",
-                        vw_conf.value_weight_col: "value_weight",
-                    }
-                ).select(["date", "permno", "value_weight"])
+                # Market cap observed at `date` weights the returns realized
+                # `observation_lag_months` later (default 1: end of t-1 for month t).
+                lag = vw_conf.observation_lag_months
+                value_weights_df = (
+                    value_weights_df.with_columns(
+                        pl.col(vw_conf.date_column)
+                        .dt.truncate("1mo")
+                        .dt.offset_by(f"{lag}mo")
+                        .alias(MONTH_KEY)
+                    )
+                    .rename(
+                        {
+                            vw_conf.id_column: pred_id_col,
+                            vw_conf.value_weight_col: "value_weight",
+                        }
+                    )
+                    .select([MONTH_KEY, pred_id_col, "value_weight"])
+                )
+                self._check_unique_keys(
+                    value_weights_df, [MONTH_KEY, pred_id_col], vw_conf.file_name
+                )
 
         market_benchmark_df = None
         if input_conf.market_benchmark:
             bm_conf = input_conf.market_benchmark
             market_benchmark_df = self._load_additional_dataset(project_root, bm_conf)
             if market_benchmark_df is not None:
-                market_benchmark_df = market_benchmark_df.rename(
-                    {bm_conf.date_column: "date", bm_conf.return_column: "index_ret"}
-                ).select(["date", "index_ret"])
+                market_benchmark_df = (
+                    self._add_month_key(market_benchmark_df, bm_conf.date_column)
+                    .rename({bm_conf.return_column: "index_ret"})
+                    .select([MONTH_KEY, "index_ret"])
+                )
+                self._check_unique_keys(
+                    market_benchmark_df, [MONTH_KEY], bm_conf.file_name
+                )
 
         # --- Merge all data sources for each model's predictions ---
         merged_data_for_models = {}
         for model_name in input_conf.prediction_model_names:
             pred_file = predictions_dir / f"{model_name}_predictions.parquet"
             if not pred_file.exists():
-                logger.warning(
-                    f"Prediction file for model '{model_name}' not found. Skipping."
+                raise FileNotFoundError(
+                    f"Prediction file for model '{model_name}' not found at: {pred_file}"
                 )
-                continue
 
             # Start with the prediction data
-            preds_df = pl.read_parquet(pred_file)
+            preds_df = self._add_month_key(pl.read_parquet(pred_file), pred_date_col)
 
             # Join with risk-free data (time-series join)
-            final_df = preds_df.join(risk_free_df, on="date", how="left")
+            final_df = preds_df.join(risk_free_df, on=MONTH_KEY, how="left")
+            missing_rf = (
+                final_df.filter(pl.col("risk_free_rate").is_null())
+                .get_column(MONTH_KEY)
+                .unique()
+                .sort()
+            )
+            if missing_rf.len() > 0:
+                raise ValueError(
+                    f"No risk-free rate for {missing_rf.len()} prediction month(s) of model "
+                    f"'{model_name}': {[d.strftime('%Y-%m') for d in missing_rf.to_list()]}"
+                )
 
             # Join with value-weighting data if it exists (panel join)
             if value_weights_df is not None:
                 final_df = final_df.join(
-                    value_weights_df, on=["date", "permno"], how="left"
+                    value_weights_df, on=[MONTH_KEY, pred_id_col], how="left"
                 )
 
             # Join with market benchmark data if it exists (time-series join)
             if market_benchmark_df is not None:
-                final_df = final_df.join(market_benchmark_df, on="date", how="left")
+                final_df = final_df.join(market_benchmark_df, on=MONTH_KEY, how="left")
+                pred_months = final_df.get_column(MONTH_KEY).n_unique()
+                unmatched = (
+                    final_df.filter(pl.col("index_ret").is_null())
+                    .get_column(MONTH_KEY)
+                    .n_unique()
+                )
+                if unmatched:
+                    logger.warning(
+                        f"Market benchmark has no return for {unmatched}/{pred_months} "
+                        f"prediction months of model '{model_name}'."
+                    )
+                else:
+                    logger.info(
+                        f"Market benchmark matched all {pred_months} prediction months "
+                        f"of model '{model_name}'."
+                    )
 
-            merged_data_for_models[model_name] = final_df
+            merged_data_for_models[model_name] = final_df.drop(MONTH_KEY)
             logger.info(
                 f"Successfully loaded and merged all data for model '{model_name}'."
             )
@@ -158,8 +257,9 @@ class PortfolioManager:
                 pl.col(date_col),
                 ((1 + pl.col("return")).cum_prod() - 1).alias("cumulative_return"),
             )
-            .explode(["date", "cumulative_return"])
+            .explode([date_col, "cumulative_return"])
             .sort(date_col)
+            .rename({date_col: "date"})  # the reporter plots a 'date' column
         )
 
         return cumulative_decile_returns, is_descending
@@ -195,7 +295,7 @@ class PortfolioManager:
                     if value_weight_col_name not in monthly_data.columns:
                         logger.error(
                             f"Value weighting requested, but the column '{value_weight_col_name}' was not found in the merged data. "
-                            "Please check the 'company_values_weights' configuration. Skipping strategy."
+                            "Please check the 'company_value_weights' configuration. Skipping strategy."
                         )
                         continue
                     monthly_data_for_strat = monthly_data.filter(
@@ -277,10 +377,9 @@ class PortfolioManager:
                 portfolio_return = long_return - short_return
                 risk_free_rate = monthly_data["risk_free_rate"].first()
                 if not isinstance(risk_free_rate, (float, int)):
-                    logger.warning(
-                        f"Could not find a valid risk-free rate for date {date}. Skipping."
+                    raise ValueError(
+                        f"Could not find a valid risk-free rate for date {date}."
                     )
-                    continue
 
                 all_monthly_returns.append(
                     {
@@ -326,10 +425,9 @@ class PortfolioManager:
             logger.info(f"--- Processing Portfolios for Model: {model_name} ---")
             monthly_returns_df = self._calculate_monthly_returns(data)
             if monthly_returns_df.is_empty():
-                logger.warning(
+                raise ValueError(
                     f"No monthly returns could be calculated for model '{model_name}'."
                 )
-                continue
 
             for (strat_name_raw,), strategy_returns in monthly_returns_df.group_by(
                 "strategy", maintain_order=True
@@ -348,9 +446,16 @@ class PortfolioManager:
 
                 summary_metrics: Dict[str, Any] = {}
                 if "sharpe_ratio" in self.config.metrics:
+                    # Zero-cost long-short portfolio: no risk-free subtraction.
                     summary_metrics["sharpe_ratio"] = metrics.annualized_sharpe_ratio(
-                        strategy_returns["portfolio_return"],
-                        strategy_returns["risk_free_rate"],
+                        strategy_returns["portfolio_return"]
+                    )
+                    # Long leg alone is an invested portfolio: excess of the risk-free rate.
+                    summary_metrics["long_leg_sharpe_ratio"] = (
+                        metrics.annualized_sharpe_ratio(
+                            strategy_returns["long_return"],
+                            strategy_returns["risk_free_rate"],
+                        )
                     )
                 if "expected_shortfall" in self.config.metrics:
                     summary_metrics["expected_shortfall"] = metrics.expected_shortfall(
@@ -365,13 +470,16 @@ class PortfolioManager:
                             (1 + pl.col("portfolio_return")).cum_prod() - 1
                         ),
                         cumulative_risk_free=(
-                            (1 + pl.col("risk_free_rate") / 12).cum_prod() - 1
+                            (1 + pl.col("risk_free_rate")).cum_prod() - 1
                         ),
                     )
 
                     if "index_ret" in data.columns:
+                        pred_date_col = self.config.input_data.precomputed_prediction_files.date_column
                         plot_df = plot_df.join(
-                            data.select(["date", "index_ret"]).unique(subset="date"),
+                            data.select([pred_date_col, "index_ret"])
+                            .unique(subset=pred_date_col)
+                            .rename({pred_date_col: "date"}),
                             on="date",
                             how="left",
                         ).with_columns(

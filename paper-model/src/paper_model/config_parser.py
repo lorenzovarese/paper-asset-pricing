@@ -2,6 +2,7 @@ from pathlib import Path
 import yaml
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     ValidationError,
     field_validator,
@@ -9,6 +10,13 @@ from pydantic import (
 )
 from typing import List, Literal, Optional, Tuple, Union, Dict, Any
 from enum import Enum
+
+
+class StrictModel(BaseModel):
+    """Base for all config models: unknown keys are an error, not silently dropped."""
+
+    model_config = ConfigDict(extra="forbid")
+
 
 # --- Pydantic Models for Configuration Schema ---
 
@@ -33,24 +41,37 @@ class WeightingScheme(str, Enum):
     MKT_CAP = "mkt_cap"
 
 
-class InputDataConfig(BaseModel):
+class InputDataConfig(StrictModel):
     dataset_name: str
     splitted: SplittedType
     date_column: str
     id_column: str
-    risk_free_rate_col: Optional[str] = None
+    risk_free_rate_col: Optional[str] = Field(
+        None,
+        description="Deprecated: accepted for backward compatibility but not used.",
+    )
 
 
-class EvaluationConfig(BaseModel):
+class EvaluationConfig(StrictModel):
     implementation: EvaluationImplementation
     train_month: int = Field(..., gt=0)
     validation_month: int = Field(0, ge=0)
     testing_month: int = Field(..., gt=0)
     step_month: int = Field(..., gt=0)
-    metrics: List[str] = Field(default_factory=list)
+    metrics: List[Literal["mse", "r2_oos", "r2_adj_oos"]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_step(self) -> "EvaluationConfig":
+        if self.step_month < self.testing_month:
+            raise ValueError(
+                f"'step_month' ({self.step_month}) must be >= 'testing_month' "
+                f"({self.testing_month}); otherwise test windows overlap and the same "
+                "(date, id) is predicted more than once."
+            )
+        return self
 
 
-class FeatureSelectionConfig(BaseModel):
+class FeatureSelectionConfig(StrictModel):
     """Defines the 'all_except' feature selection method."""
 
     method: Literal["all_except"]
@@ -62,7 +83,7 @@ class FeatureSelectionConfig(BaseModel):
 # --- Model-specific Configurations ---
 
 
-class BaseModelConfig(BaseModel):
+class BaseModelConfig(StrictModel):
     name: str
     type: str
     target_column: str
@@ -268,7 +289,7 @@ AnyModel = Union[
 ]
 
 
-class ModelsConfig(BaseModel):
+class ModelsConfig(StrictModel):
     input_data: InputDataConfig
     evaluation: EvaluationConfig
     models: List[AnyModel]

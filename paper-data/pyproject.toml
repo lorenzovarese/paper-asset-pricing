@@ -1,12 +1,14 @@
 [project]
 name = "paper-data"
-version = "0.1.2"
+version = "0.2.0"
 description = "A flexible, configuration-driven data pipeline for asset-pricing research."
 readme = "README.md"
 authors = [
     { name = "Lorenzo Varese", email = "55581163+lorenzovarese@users.noreply.github.com" },
 ]
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "datasets>=3.6.0",
     "pandas>=2.2.3",
@@ -23,14 +25,14 @@ dependencies = [
 paper-data = "paper_data.run_pipeline:main" # entry point for debug purposes
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/paper_data"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/paper_data/**", "README.md", "LICENSE"] # optional sdist config
+include = ["src/paper_data/**", "README.md", "LICENSE", "NOTICE"] # optional sdist config
 
 [dependency-groups]
 dev = [

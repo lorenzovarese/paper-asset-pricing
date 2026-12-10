@@ -1,12 +1,14 @@
 [project]
 name = "paper-portfolio"
-version = "0.1.1"
+version = "0.2.0"
 description = "A portfolio construction and analysis tool for asset-pricing strategies."
 readme = "README.md"
 authors = [
     { name = "Lorenzo Varese", email = "55581163+lorenzovarese@users.noreply.github.com" },
 ]
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "matplotlib>=3.10.0",
     "polars>=1.30.0",
@@ -18,11 +20,11 @@ dependencies = [
 paper-portfolio = "paper_portfolio.run_pipeline:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/paper_portfolio"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/paper_portfolio/**", "README.md", "LICENSE"]
+include = ["src/paper_portfolio/**", "README.md", "LICENSE", "NOTICE"]

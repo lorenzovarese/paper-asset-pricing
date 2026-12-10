@@ -4,7 +4,7 @@
 [![PyPI version](https://badge.fury.io/py/paper-asset-pricing.svg)](https://badge.fury.io/py/paper-asset-pricing)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/release/python-3110/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 `paper-asset-pricing` is the central command-line interface (CLI) and orchestration engine for the P.A.P.E.R (Platform for Asset Pricing Experimentation and Research) monorepo. It provides a unified entry point for initializing new research projects and executing the entire end-to-end asset pricing workflow.
 
@@ -232,8 +232,8 @@ We welcome contributions to `paper-asset-pricing`! If you have suggestions for n
 
 ---
 
-## 📄 License
+## License
 
-`paper-asset-pricing` is distributed under the MIT License. See the `LICENSE` file for more information.
+`paper-asset-pricing` is licensed under the Apache License, Version 2.0. See `LICENSE` and `NOTICE`. Releases up to 0.1.3 were distributed under the MIT License and remain available under those terms.
 
 ---

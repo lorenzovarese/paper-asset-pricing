@@ -23,8 +23,8 @@
 #   train_month: 120
 #   validation_month: 24
 #   testing_month: 12
-#   step_month: 12
-#   metrics: [ "mse", "r2_oos", "r2_adj_oos" ]
+#   step_month: 12               # must be >= testing_month (no overlapping test windows)
+#   metrics: [ "mse", "r2_oos", "r2_adj_oos" ]  # pooled_r2_oos is always reported as well
 
 # --- Model Definitions ---
 # A list of all models to be trained and evaluated.

@@ -1,9 +1,38 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 import polars as pl
-from typing import Any, TypeVar, Generic
+from typing import Any, Callable, TypeVar, Generic
+
+import numpy as np
 
 ModelType = TypeVar("ModelType")
+
+
+def predict_by_position(
+    data: pl.DataFrame,
+    feature_cols: list[str],
+    name: str,
+    predict_fn: Callable[[pl.DataFrame], np.ndarray],
+) -> pl.Series:
+    """
+    Predicts for the rows of `data` that have complete features and returns a
+    Series aligned row-by-row with `data` (null where features are missing).
+
+    Alignment is positional, so it does not depend on (date, id) keys being
+    unique or on any join preserving row order.
+    """
+    complete = (
+        ~pl.any_horizontal(pl.col(c).is_null() for c in feature_cols)
+        if feature_cols
+        else pl.lit(True)
+    )
+    mask = data.select(complete.alias("m")).get_column("m").to_numpy()
+    values = np.full(data.height, np.nan, dtype=np.float64)
+    if mask.any():
+        values[mask] = np.asarray(
+            predict_fn(data.filter(pl.Series(mask))), dtype=np.float64
+        ).ravel()
+    return pl.Series(name, values, dtype=pl.Float64).fill_nan(None)
 
 
 class BaseModel(ABC, Generic[ModelType]):

@@ -4,6 +4,7 @@ from typer.testing import CliRunner
 from unittest.mock import MagicMock, patch, call
 import subprocess
 import zipfile
+from pathlib import Path
 
 import paper_asset_pricing.cli as cli  # type: ignore
 
@@ -109,7 +110,8 @@ def test_init_fails_on_nonempty_dir_without_force(tmp_path):
 
 def test_init_overwrites_nonempty_dir_with_force(tmp_path):
     d = tmp_path / "proj"
-    d.mkdir()
+    (d / "configs").mkdir(parents=True)
+    (d / "configs" / "paper-project.yaml").write_text("project_name: proj\n")
     (d / "keep.txt").write_text("something")
     with patch("paper_asset_pricing.cli.shutil.which", return_value=None):
         result = runner.invoke(cli.app, ["init", "proj", "--force"])
@@ -492,3 +494,182 @@ def test_publish_zenodo_handles_api_error(
     assert result.exit_code == 1
     assert "❌ A Zenodo API error occurred: 400" in result.stderr
     assert "Validation error" in result.stderr
+
+
+# --- a failing model makes `paper execute models` exit 1 ---
+
+
+def test_execute_models_exits_1_when_a_model_fails(project, monkeypatch):
+    from datetime import date
+
+    import polars as pl
+    import yaml
+    from paper_model.manager import ModelManager
+    from paper_model.models.base import BaseModel as PaperBaseModel
+
+    class Boom(PaperBaseModel):
+        def train(self, train_data, validation_data=None):
+            raise RuntimeError("boom")
+
+        def predict(self, data):  # pragma: no cover
+            raise AssertionError
+
+        def evaluate(self, y_true, y_pred):  # pragma: no cover
+            return {}
+
+    monkeypatch.setitem(ModelManager.MODEL_REGISTRY, "ols", Boom)
+    processed = project / "data" / "processed"
+    processed.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "date": [date(2020, m, 28) for m in range(1, 7)],
+            "permno": [1] * 6,
+            "x": [1.0] * 6,
+            "ret": [0.01] * 6,
+        }
+    ).write_parquet(processed / "panel.parquet")
+    (project / "configs" / cli.MODELS_COMPONENT_CONFIG_FILENAME).write_text(
+        yaml.dump(
+            {
+                "input_data": {
+                    "dataset_name": "panel",
+                    "splitted": "none",
+                    "date_column": "date",
+                    "id_column": "permno",
+                },
+                "evaluation": {
+                    "implementation": "rolling window",
+                    "train_month": 3,
+                    "testing_month": 1,
+                    "step_month": 1,
+                },
+                "models": [
+                    {
+                        "name": "m",
+                        "type": "ols",
+                        "target_column": "ret",
+                        "features": ["x"],
+                    }
+                ],
+            }
+        )
+    )
+    result = runner.invoke(cli.app, ["execute", "models", "-p", str(project)])
+    assert result.exit_code == 1
+    assert "unexpected error" in result.stderr
+
+
+# --- archive must not leak credentials or model binaries; HTTP timeouts ---
+
+
+def test_create_archive_excludes_env_and_model_files(mock_zenodo_project):
+    p = mock_zenodo_project
+    (p / ".env").write_text("ZENODO_TOKEN=secret")
+    (p / ".env.local").write_text("WRDS_PASSWORD=secret")
+    (p / "models" / "saved").mkdir(parents=True, exist_ok=True)
+    for name in ("m.joblib", "net.pt", "obj.pkl"):
+        (p / "models" / "saved" / name).write_bytes(b"x")
+    archive_path = p.parent / "a.zip"
+    cli._create_archive(p, archive_path)
+    with zipfile.ZipFile(archive_path) as zf:
+        names = zf.namelist()
+    assert ".env" not in names and ".env.local" not in names
+    assert not any(n.endswith((".joblib", ".pt", ".pkl")) for n in names)
+    assert "results.txt" in names
+
+
+@pytest.mark.parametrize("field", ["password", "user"])
+@patch("paper_asset_pricing.cli.requests.post")
+@patch("paper_asset_pricing.cli.requests.put")
+@patch("paper_asset_pricing.cli.os.getenv", return_value="DUMMY_TOKEN")
+@patch("paper_asset_pricing.cli.typer.prompt")
+def test_publish_zenodo_aborts_on_credentials_in_config(
+    mock_prompt, mock_getenv, mock_put, mock_post, mock_zenodo_project, field
+):
+    mock_prompt.side_effect = ["Test Author", "Test University"]
+    (mock_zenodo_project / "configs" / cli.DATA_COMPONENT_CONFIG_FILENAME).write_text(
+        f"wrds_credentials:\n  {field}: s3cret\n"
+    )
+    result = runner.invoke(
+        cli.app, ["publish", "zenodo", "-p", str(mock_zenodo_project)]
+    )
+    assert result.exit_code == 1
+    assert "wrds_credentials" in result.stderr
+    mock_post.assert_not_called()
+    mock_put.assert_not_called()
+    assert not (
+        mock_zenodo_project.parent / f"{mock_zenodo_project.name}_zenodo_archive.zip"
+    ).exists()
+
+
+@patch("paper_asset_pricing.cli.requests.post")
+@patch("paper_asset_pricing.cli.requests.put")
+@patch("paper_asset_pricing.cli.os.getenv", return_value="DUMMY_TOKEN")
+@patch("paper_asset_pricing.cli.typer.prompt")
+def test_publish_zenodo_allows_empty_credentials_and_sets_timeouts(
+    mock_prompt, mock_getenv, mock_put, mock_post, mock_zenodo_project
+):
+    mock_prompt.side_effect = ["Test Author", "Test University"]
+    (mock_zenodo_project / "configs" / cli.DATA_COMPONENT_CONFIG_FILENAME).write_text(
+        "wrds_credentials:\n  user: ''\n  password: null\n"
+    )
+    mock_post.return_value.json.return_value = {
+        "id": 1,
+        "links": {"bucket": "https://z.example/b", "html": "https://z.example/r/1"},
+    }
+    result = runner.invoke(
+        cli.app, ["publish", "zenodo", "-p", str(mock_zenodo_project)]
+    )
+    assert result.exit_code == 0, result.stderr
+    assert mock_post.call_args.kwargs["timeout"] == 60
+    upload_call, metadata_call = mock_put.call_args_list
+    assert upload_call.kwargs["timeout"] == 600
+    assert metadata_call.kwargs["timeout"] == 60
+
+
+# --- `paper init --force` must never delete the wrong directory ---
+
+
+def _nonempty(d):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "configs").mkdir(exist_ok=True)
+    (d / "configs" / "paper-project.yaml").write_text("project_name: x\n")
+    (d / "precious.txt").write_text("keep me")
+    return d
+
+
+@pytest.mark.parametrize("case", ["cwd", "ancestor", "home", "root", "not_a_project"])
+def test_init_force_refuses_dangerous_targets(tmp_path, monkeypatch, case):
+    rmtree = MagicMock()
+    monkeypatch.setattr(cli.shutil, "rmtree", rmtree)
+    if case == "cwd":
+        target = _nonempty(tmp_path / "proj")
+        monkeypatch.chdir(target)
+        arg = "."
+    elif case == "ancestor":
+        target = _nonempty(tmp_path / "proj")
+        (target / "sub").mkdir()
+        monkeypatch.chdir(target / "sub")
+        arg = str(target)
+    elif case == "home":
+        target = _nonempty(tmp_path / "home")
+        monkeypatch.setenv("HOME", str(target))
+        arg = str(target)
+    elif case == "root":
+        target = Path(Path.cwd().anchor)
+        arg = str(target)
+    else:
+        target = tmp_path / "notproj"
+        target.mkdir()
+        (target / "precious.txt").write_text("keep me")
+        arg = str(target)
+
+    with patch("paper_asset_pricing.cli.shutil.which", return_value=None):
+        result = runner.invoke(cli.app, ["init", arg, "--force"])
+
+    assert result.exit_code == 1
+    assert "Refusing" in result.stderr
+    rmtree.assert_not_called()
+    assert target.exists()
+    if case != "root":
+        assert (target / "precious.txt").exists()

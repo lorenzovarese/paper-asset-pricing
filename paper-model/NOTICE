@@ -1,0 +1,9 @@
+P.A.P.E.R - Platform for Asset-Pricing Experimentation and Research
+Copyright 2025-2026 Lorenzo Varese
+
+Starting with version 0.2.0, this product is licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+Earlier releases (paper-asset-pricing up to 0.1.3, paper-data up to 0.1.2,
+paper-model up to 0.1.1 and paper-portfolio up to 0.1.1) were distributed
+under the MIT License and remain available under those terms.

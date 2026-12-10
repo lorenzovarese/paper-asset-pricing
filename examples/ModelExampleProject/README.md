@@ -85,5 +85,5 @@ The `models/` directory will contain the following subdirectories filled with re
 -   `models/predictions/`: A set of Parquet files (e.g., `elastic_net_model_predictions.parquet`, `nn3_model_predictions.parquet`) containing the out-of-sample return predictions for each stock and month. These files are the primary input for the `paper-portfolio` phase.
 -   `models/evaluations/`:
     -   A Parquet file for each model (e.g., `pcr_tuned_model_evaluation_metrics.parquet`) containing the performance metrics (`mse`, `r2_oos`, etc.) for each individual testing period.
-    -   A text report for each model (e.g., `pcr_tuned_model_evaluation_report.txt`) with aggregated performance statistics.
+    -   A text report (e.g., `pcr_tuned_model_evaluation_report.txt`) and a summary Parquet file (e.g., `pcr_tuned_model_summary.parquet`) for each model with the pooled out-of-sample R² over all test observations (`pooled_r2_oos`) and averages of the monthly metrics (`avg_monthly_r2_oos`, ...).
 -   `models/saved/`: A collection of `.joblib` files containing the saved model objects for each training window, which can be loaded later for inspection or custom analysis.

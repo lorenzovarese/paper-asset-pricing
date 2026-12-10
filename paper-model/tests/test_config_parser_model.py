@@ -20,7 +20,7 @@ def make_minimal_config(tmp_path, override: dict = None):  # type: ignore
             "train_month": 12,
             "validation_month": 1,
             "testing_month": 3,
-            "step_month": 1,
+            "step_month": 3,
             "metrics": ["mse", "r2_oos"],
         },
         "models": [
@@ -95,3 +95,57 @@ def test_ols_requires_market_cap(tmp_path):
     bad = make_minimal_config(tmp_path, override=override)
     with pytest.raises(ValueError):
         load_config(bad)
+
+
+def test_unknown_key_raises(tmp_path):
+    """Unknown keys are rejected, at top level, nested, and inside a model."""
+    path = make_minimal_config(tmp_path, {"evalution": {}})
+    with pytest.raises(ValueError, match="evalution"):
+        load_config(path)
+
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["evaluation"]["test_month"] = 3
+    path.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="test_month"):
+        load_config(path)
+
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["models"][0]["n_estimator"] = 3
+    path.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="n_estimator"):
+        load_config(path)
+
+
+def test_deprecated_risk_free_rate_col_still_accepted(tmp_path):
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["input_data"]["risk_free_rate_col"] = "rf"
+    path = tmp_path / "models-config.yaml"
+    path.write_text(yaml.dump(cfg))
+    assert load_config(path).input_data.risk_free_rate_col == "rf"
+
+
+def test_step_smaller_than_testing_raises(tmp_path):
+    """Overlapping test windows would duplicate (date, id) predictions."""
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["evaluation"]["step_month"] = 1
+    path = tmp_path / "models-config.yaml"
+    path.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="step_month"):
+        load_config(path)
+
+
+def test_step_larger_than_testing_is_allowed(tmp_path):
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["evaluation"]["step_month"] = 6
+    path = tmp_path / "models-config.yaml"
+    path.write_text(yaml.dump(cfg))
+    assert load_config(path).evaluation.step_month == 6
+
+
+def test_unknown_metric_raises(tmp_path):
+    cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
+    cfg["evaluation"]["metrics"] = ["mse", "r2"]
+    path = tmp_path / "models-config.yaml"
+    path.write_text(yaml.dump(cfg))
+    with pytest.raises(ValueError, match="metrics"):
+        load_config(path)

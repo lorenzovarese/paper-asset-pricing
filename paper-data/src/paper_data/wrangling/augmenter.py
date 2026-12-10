@@ -96,30 +96,39 @@ def lag_columns(
         f"Applying {'lag' if periods > 0 else 'lead'} of {abs(periods)} periods to columns: {cols_to_lag}"
     )
 
+    # A row-shift lag is only meaningful when each (id, date) key is unique.
+    key_cols = [id_col, date_col] if id_col else [date_col]
+    n_dupes = df.select(key_cols).is_duplicated().sum()
+    if n_dupes:
+        examples = (
+            df.filter(df.select(key_cols).is_duplicated())
+            .select(key_cols)
+            .unique()
+            .head(5)
+            .to_dicts()
+        )
+        raise ValueError(
+            f"Cannot lag: {n_dupes} rows have duplicate keys {key_cols}. "
+            f"Examples: {examples}"
+        )
+
+    # Sort the frame BEFORE building the shift expressions. `.over()` scatters
+    # results back to the group's original row positions, so the rows must
+    # already be in date order within each group for the shift to be correct.
+    logger.info(f"Sorting DataFrame by {key_cols} before lagging.")
+    out_df = df.sort(key_cols)
+
     # Define expressions for creating lagged columns
     expressions = []
     for i, col in enumerate(cols_to_lag):
         lagged_col_name = lagged_col_names[i]
         if id_col:
-            # Panel data lag: group by id_col, sort by date_col within the group
-            expr = (
-                pl.col(col)
-                .sort_by(date_col)
-                .shift(periods)
-                .over(id_col)
-                .alias(lagged_col_name)
-            )
+            # Panel data lag: shift within each id group (frame already sorted)
+            expr = pl.col(col).shift(periods).over(id_col).alias(lagged_col_name)
         else:
-            # Time-series lag: sort the whole frame by date_col first
+            # Time-series lag (frame already sorted by date)
             expr = pl.col(col).shift(periods).alias(lagged_col_name)
         expressions.append(expr)
-
-    # Sort the dataframe correctly before applying expressions
-    # For panel data, .over() handles internal sorting. For time-series, we must sort the frame.
-    out_df = df.clone()
-    if not id_col:
-        logger.info(f"Sorting DataFrame by '{date_col}' for time-series operations.")
-        out_df = out_df.sort(date_col)
 
     # Apply all expressions at once
     out_df = out_df.with_columns(expressions)

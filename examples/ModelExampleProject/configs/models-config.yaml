@@ -163,6 +163,7 @@ models:
   epochs: 100 # Maximum number of passes through the training data.
   patience: 5 # Stop training if validation loss doesn't improve for 5 epochs.
   n_ensembles: 10 # Train 10 identical networks and average their predictions for stability.
+  device: "cpu" # "auto" picked a CUDA GPU unsupported by the installed torch build when regenerating outputs
   random_state: 306
   save_model_checkpoints: true
   save_prediction_results: true
@@ -182,6 +183,7 @@ models:
   epochs: 100
   patience: 5
   n_ensembles: 10
+  device: "cpu"
   random_state: 306
   save_model_checkpoints: true
   save_prediction_results: true

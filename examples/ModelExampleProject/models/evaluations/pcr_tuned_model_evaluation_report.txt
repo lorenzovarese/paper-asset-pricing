@@ -1,0 +1,15 @@
+--- Model Evaluation Report: pcr_tuned_model ---
+Generated on: 2026-12-10 22:46:59,814
+
+Metrics:
+  pooled_r2_oos: 0.0206
+  n_test_obs: 928.0000
+  n_test_months: 216.0000
+  avg_monthly_mse: 0.0061
+  std_monthly_mse: 0.0079
+  avg_monthly_r2_oos: 0.0078
+  std_monthly_r2_oos: 0.3404
+  avg_monthly_r2_adj_oos: 0.0078
+  std_monthly_r2_adj_oos: 0.3404
+
+--- End of Report ---

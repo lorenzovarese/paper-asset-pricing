@@ -1,19 +1,26 @@
 from pathlib import Path
 import yaml
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import List, Literal, Union, Optional
+
+
+class StrictModel(BaseModel):
+    """Base for all config models: unknown keys are an error, not silently dropped."""
+
+    model_config = ConfigDict(extra="forbid")
+
 
 # --- Individual Data Source Configurations ---
 
 
-class PredictionFilesConfig(BaseModel):
+class PredictionFilesConfig(StrictModel):
     """Configuration for loading pre-computed prediction files."""
 
     date_column: str = "date"
     id_column: str = "permno"
 
 
-class CompanyValuesConfig(BaseModel):
+class CompanyValuesConfig(StrictModel):
     """Configuration for the value-weighting data."""
 
     file_name: str
@@ -21,18 +28,38 @@ class CompanyValuesConfig(BaseModel):
     id_column: str = "permno"
     date_format: str = "%Y-%m-%d"
     value_weight_col: str = "market_value"
+    observation_lag_months: int = Field(
+        1,
+        ge=0,
+        description=(
+            "Provide market cap observed at 'date'; it is applied to returns realized "
+            "this many months later. Default 1: weights for month t use the market cap "
+            "at the end of t-1, so they contain no information from month t."
+        ),
+    )
 
 
-class RiskFreeDatasetConfig(BaseModel):
+class RiskFreeDatasetConfig(StrictModel):
     """Configuration for the risk-free rate data."""
 
     file_name: str
     date_column: str = "date"
     return_column: str = "rf"
     date_format: str = "%Y-%m-%d"
+    rf_frequency: Literal["monthly", "annual"] = Field(
+        ...,
+        description=(
+            "Whether the rate in 'return_column' is a monthly rate or an annual rate. "
+            "Annual rates are converted to monthly with (1 + r) ** (1/12) - 1."
+        ),
+    )
+    rf_units: Literal["decimal", "percent"] = Field(
+        "decimal",
+        description="'decimal' (0.004) or 'percent' (0.4). Percent values are divided by 100.",
+    )
 
 
-class MarketBenchmarkConfig(BaseModel):
+class MarketBenchmarkConfig(StrictModel):
     """Configuration for a market index benchmark."""
 
     name: str = Field(
@@ -47,7 +74,7 @@ class MarketBenchmarkConfig(BaseModel):
 # --- Main Input Data Configuration ---
 
 
-class InputDataConfig(BaseModel):
+class InputDataConfig(StrictModel):
     """Defines all data inputs for the portfolio analysis."""
 
     prediction_model_names: List[str]
@@ -61,7 +88,7 @@ class InputDataConfig(BaseModel):
 # --- Strategy and Top-Level Configuration ---
 
 
-class PortfolioStrategyConfig(BaseModel):
+class PortfolioStrategyConfig(StrictModel):
     """Defines a single long-short portfolio strategy."""
 
     name: str
@@ -70,7 +97,7 @@ class PortfolioStrategyConfig(BaseModel):
     short_quantiles: List[float] = Field(..., min_length=2, max_length=2)
 
 
-class PortfolioConfig(BaseModel):
+class PortfolioConfig(StrictModel):
     """The root configuration model for the entire portfolio pipeline."""
 
     input_data: InputDataConfig

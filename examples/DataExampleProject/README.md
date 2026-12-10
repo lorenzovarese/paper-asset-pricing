@@ -67,7 +67,7 @@ ingestion:
   path: "firm_synthetic.csv" # Path to the CSV file relative to the data/raw directory
   format: "csv"
   date_column: { "date": "%Y%m%d" }
-  firm_id_column: "permco"
+  id_column: "permco" # alias: firm_id_column
 
 - name: "macro" # Second dataset: macroeconomic data
   path: "macro_synthetic.csv"

@@ -25,6 +25,7 @@ class GoogleSheetConnector(DataConnector):
         url: str,
         cache_path: Path,
         ignore_thousands_separator: bool = False,
+        id_column: str | None = None,
         **read_csv_kwargs,
     ):
         """
@@ -32,11 +33,13 @@ class GoogleSheetConnector(DataConnector):
             url: The full URL to the Google Sheet.
             cache_path: The local path to save/load the cached CSV file.
             ignore_thousands_separator: If True, will attempt to remove commas from numeric-like columns.
+            id_column: Identifier column; never converted (identifiers like '00123' stay text).
             **read_csv_kwargs: Extra keyword arguments for :func:`polars.read_csv`.
         """
         self.url = url
         self.cache_path = cache_path
         self.ignore_thousands_separator = ignore_thousands_separator
+        self.id_column = id_column
         self._read_csv_kwargs = read_csv_kwargs
         self._download_url = self._prepare_download_url()
 
@@ -107,17 +110,28 @@ class GoogleSheetConnector(DataConnector):
             **kwargs_for_polars,  # Pass the cleaned kwargs here too
         )
 
-        # Identify columns that are not the date column and attempt to clean them.
-        date_col_name = list(date_column_info.keys())
-        cols_to_clean = [col for col in df.schema.names() if col not in date_col_name]
+        # Clean every column except the date and id columns. A column is converted
+        # only if removing the separators makes ALL its values numeric; otherwise it
+        # is a text column (e.g. a ticker) and is kept as string.
+        excluded = set(date_column_info.keys())
+        if self.id_column:
+            excluded.add(self.id_column)
+        converted, kept_as_text = [], []
+        for col in df.schema.names():
+            if col in excluded:
+                continue
+            original = df.get_column(col)
+            cleaned = original.str.replace_all(",", "").cast(pl.Float64, strict=False)
+            if cleaned.null_count() == original.null_count():
+                df = df.with_columns(cleaned.alias(col))
+                converted.append(col)
+            else:
+                kept_as_text.append(col)
 
-        # Create expressions to remove commas and then cast to a numeric type.
-        cleaning_expressions = [
-            pl.col(c).str.replace_all(",", "").cast(pl.Float64, strict=False).alias(c)
-            for c in cols_to_clean
-        ]
-
-        df = df.with_columns(cleaning_expressions)
-        logger.info(f"Cleaned thousands separators from columns: {cols_to_clean}")
+        logger.info(f"Cleaned thousands separators from columns: {converted}")
+        if kept_as_text:
+            logger.info(
+                f"Columns kept as text (not all values are numeric): {kept_as_text}"
+            )
 
         return df

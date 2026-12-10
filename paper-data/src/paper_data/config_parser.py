@@ -1,14 +1,29 @@
 from pathlib import Path
 import yaml
 from pydantic import (
+    AliasChoices,
     BaseModel,
+    ConfigDict,
     Field,
     ValidationError,
     field_validator,
     model_validator,
 )
-from typing import Annotated, List, Literal, Optional, Union, Dict
+from typing import Annotated, Any, List, Literal, Optional, Union, Dict
+
+import polars as pl
 from enum import Enum
+
+
+class StrictModel(BaseModel):
+    """Base for all config models: unknown keys are an error, not silently dropped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _is_polars_dtype_name(name: str) -> bool:
+    dtype = getattr(pl, name, None)
+    return isinstance(dtype, type) and issubclass(dtype, pl.DataType)
 
 
 # --- Enums for controlled vocabularies ---
@@ -35,7 +50,7 @@ class PartitionStrategy(str, Enum):
 
 
 # --- Ingestion Configuration Models ---
-class BaseIngestionConfig(BaseModel):
+class BaseIngestionConfig(StrictModel):
     name: str
     format: IngestionFormat
     date_column: Dict[str, str] = Field(
@@ -43,13 +58,26 @@ class BaseIngestionConfig(BaseModel):
     )
     id_column: Optional[str] = Field(
         None,
-        description="The firm/entity identifier column. Defaults to date_column for time-series data.",
+        validation_alias=AliasChoices("id_column", "firm_id_column"),
+        description=(
+            "The firm/entity identifier column (alias: 'firm_id_column'). "
+            "Leave unset for time-series data."
+        ),
     )
     to_lowercase_cols: bool = False
     ignore_thousands_separator: bool = Field(
         False,
         description="If True, removes commas from numeric strings before parsing.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_both_id_aliases(cls, data):
+        if isinstance(data, dict) and "id_column" in data and "firm_id_column" in data:
+            raise ValueError(
+                "Specify only one of 'id_column' and 'firm_id_column' (they are aliases)."
+            )
+        return data
 
     @field_validator("date_column")
     def _validate_date_column(cls, v: Dict[str, str]) -> Dict[str, str]:
@@ -69,6 +97,37 @@ class BaseIngestionConfig(BaseModel):
 class CSVConfig(BaseIngestionConfig):
     format: Literal[IngestionFormat.CSV]
     path: str
+    infer_schema_length: Optional[int] = Field(
+        None,
+        ge=0,
+        description=(
+            "Rows used to infer column types. None (default) scans the whole file, "
+            "which is needed for large sparse files such as OSAP."
+        ),
+    )
+    schema_overrides: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Column -> polars dtype name (e.g. 'Float64', 'Int64', 'String').",
+    )
+    null_values: List[str] = Field(
+        default_factory=lambda: ["", "NA", "NaN", "nan", "."],
+        description="Strings read as null.",
+    )
+
+    @field_validator("schema_overrides")
+    @classmethod
+    def _validate_schema_overrides(cls, v: Dict[str, str]) -> Dict[str, str]:
+        for col, name in v.items():
+            if not _is_polars_dtype_name(name):
+                raise ValueError(
+                    f"Unknown polars dtype '{name}' for column '{col}' in 'schema_overrides'. "
+                    "Use a name such as 'Float64', 'Float32', 'Int64' or 'String'."
+                )
+        return v
+
+    def polars_schema_overrides(self) -> Dict[str, Any]:
+        """Returns `schema_overrides` with dtype names resolved to polars dtypes."""
+        return {col: getattr(pl, name) for col, name in self.schema_overrides.items()}
 
 
 class GoogleSheetConfig(BaseIngestionConfig):
@@ -85,7 +144,7 @@ AnyIngestionConfig = Union[CSVConfig, GoogleSheetConfig, WRDSConfig]
 
 
 # --- Wrangling Pipeline Operation Models ---
-class BaseOperation(BaseModel):
+class BaseOperation(StrictModel):
     operation: str
     output_name: str
 
@@ -98,7 +157,7 @@ class ImputationConfig(BaseOperation):
     fallback_to_zero: bool = False
 
 
-class ScaleRangeConfig(BaseModel):
+class ScaleRangeConfig(StrictModel):
     min: float
     max: float
 
@@ -118,7 +177,7 @@ class MergeConfig(BaseOperation):
     how: MergeStrategy
 
 
-class LagColumnsConfig(BaseModel):
+class LagColumnsConfig(StrictModel):
     method: LagMethod
     columns: List[str]
 
@@ -184,7 +243,7 @@ AnyWranglingOperation = Union[
 
 
 # --- Export Configuration Models ---
-class ExportConfig(BaseModel):
+class ExportConfig(StrictModel):
     dataset_name: str
     output_filename_base: str
     format: Literal["parquet"]
@@ -192,12 +251,12 @@ class ExportConfig(BaseModel):
 
 
 # --- Top-Level Configuration Schema ---
-class WRDSCredentials(BaseModel):
+class WRDSCredentials(StrictModel):
     user: Optional[str] = None
     password: Optional[str] = None
 
 
-class DataConfig(BaseModel):
+class DataConfig(StrictModel):
     ingestion: List[AnyIngestionConfig]
     wrangling_pipeline: List[
         Annotated[AnyWranglingOperation, Field(discriminator="operation")]

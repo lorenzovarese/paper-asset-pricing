@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import polars as pl
 import logging
@@ -74,7 +75,12 @@ class DataManager:
             if isinstance(d_config, CSVConfig):
                 full_path = self._resolve_data_path(d_config.path)
                 loader = CSVLoader(
-                    path=full_path, date_col=d_config.date_col_name, id_col=id_col
+                    path=full_path,
+                    date_col=d_config.date_col_name,
+                    id_col=id_col,
+                    infer_schema_length=d_config.infer_schema_length,
+                    schema_overrides=d_config.polars_schema_overrides(),
+                    null_values=d_config.null_values,
                 )
                 df = loader.get_data(date_format=d_config.date_col_format)
             elif isinstance(d_config, GoogleSheetConfig):
@@ -84,6 +90,7 @@ class DataManager:
                     url=d_config.url,
                     cache_path=cache_path,
                     ignore_thousands_separator=d_config.ignore_thousands_separator,
+                    id_column=d_config.id_column,
                     date_column=d_config.date_column,
                 )
                 df_raw = connector.get_data()
@@ -135,7 +142,15 @@ class DataManager:
             raise ValueError(
                 f"Missing required columns: {', '.join(missing)} for dataset '{dataset_name}'."
             )
+        if isinstance(df[date_col].dtype, pl.Datetime):
+            df = df.with_columns(pl.col(date_col).cast(pl.Date))
+        if df[date_col].dtype == pl.Date:
+            # Already a date (e.g. from a database driver): nothing to parse.
+            return df
         if date_format:
+            if df[date_col].dtype.is_float():
+                # e.g. 199001.0 -> 199001 before formatting as a string
+                df = df.with_columns(pl.col(date_col).cast(pl.Int64))
             if df[date_col].dtype.is_numeric():
                 df = df.with_columns(pl.col(date_col).cast(pl.Utf8))
             df = df.with_columns(
@@ -146,6 +161,23 @@ class DataManager:
                     f"Failed to parse date values in column '{date_col}' for dataset '{dataset_name}'."
                 )
         return df
+
+    def _get_eager_dataset(self, name: str) -> pl.DataFrame:
+        """
+        Returns dataset `name` as an eager DataFrame. A dataset that so far exists
+        only as a lazy frame (output of a lazy interaction step) is collected.
+        """
+        if name in self.datasets:
+            return self.datasets[name]
+        if name in self.lazy_datasets:
+            logger.warning(
+                f"Dataset '{name}' is lazy and is used as input to a later step: "
+                "materializing it in memory (collect)."
+            )
+            df = self.lazy_datasets.pop(name).collect()
+            self.datasets[name] = df
+            return df
+        raise KeyError(f"Dataset '{name}' not found.")
 
     def _wrangle_data(self):
         for i, op in enumerate(self.config.wrangling_pipeline):
@@ -162,7 +194,7 @@ class DataManager:
                     raise ValueError(
                         f"Could not find date column metadata for dataset '{op.dataset}' in imputation step."
                     )
-                df_to_impute = self.datasets[op.dataset]
+                df_to_impute = self._get_eager_dataset(op.dataset)
                 imputed_df = impute_monthly(
                     df_to_impute,
                     date_col,
@@ -178,7 +210,7 @@ class DataManager:
                     raise ValueError(
                         f"Could not find date column metadata for dataset '{op.dataset}' in scaling step."
                     )
-                df_to_scale = self.datasets[op.dataset]
+                df_to_scale = self._get_eager_dataset(op.dataset)
                 scaled_df = scale_to_range(
                     df_to_scale, op.cols_to_scale, date_col, op.range.min, op.range.max
                 )
@@ -186,8 +218,8 @@ class DataManager:
                 self._ingestion_metadata[op.output_name] = meta
 
             elif isinstance(op, MergeConfig):
-                left_df = self.datasets[op.left_dataset]
-                right_df = self.datasets[op.right_dataset]
+                left_df = self._get_eager_dataset(op.left_dataset)
+                right_df = self._get_eager_dataset(op.right_dataset)
                 merged_df = merge_datasets(left_df, right_df, op.on, op.how.value)
                 self.datasets[op.output_name] = merged_df
                 self._ingestion_metadata[op.output_name] = self._ingestion_metadata[
@@ -199,7 +231,7 @@ class DataManager:
                     raise ValueError(
                         f"Could not find date column metadata for dataset '{op.dataset}' in lagging step."
                     )
-                df_to_lag = self.datasets[op.dataset]
+                df_to_lag = self._get_eager_dataset(op.dataset)
                 lag_method = op.columns_to_lag.method.value
                 specified_cols = op.columns_to_lag.columns
 
@@ -225,7 +257,9 @@ class DataManager:
 
             elif isinstance(op, DummyConfig):
                 dummied_df = create_dummies(
-                    self.datasets[op.dataset], op.column_to_dummy, op.drop_original_col
+                    self._get_eager_dataset(op.dataset),
+                    op.column_to_dummy,
+                    op.drop_original_col,
                 )
                 self.datasets[op.output_name] = dummied_df
                 self._ingestion_metadata[op.output_name] = meta
@@ -234,7 +268,7 @@ class DataManager:
                 if self._project_root is None:
                     raise ValueError("Project root must be set to run custom scripts.")
 
-                input_df = self.datasets[op.dataset]
+                input_df = self._get_eager_dataset(op.dataset)
 
                 # Delegate the complex logic to the dedicated function
                 output_df = run_custom_script(
@@ -266,7 +300,11 @@ class DataManager:
             elif isinstance(op, InteractionConfig):
                 self._ingestion_metadata[op.output_name] = meta
                 if op.use_lazy_engine:
-                    ldf = self.datasets[op.dataset].lazy()
+                    ldf = (
+                        self.lazy_datasets[op.dataset]
+                        if op.dataset in self.lazy_datasets
+                        else self._get_eager_dataset(op.dataset).lazy()
+                    )
                     self.lazy_datasets[op.output_name] = (
                         create_macro_firm_interactions_lazy(
                             ldf,
@@ -277,7 +315,7 @@ class DataManager:
                     )
                 else:
                     self.datasets[op.output_name] = create_macro_firm_interactions(
-                        self.datasets[op.dataset],
+                        self._get_eager_dataset(op.dataset),
                         op.macro_columns,
                         op.firm_columns,
                         op.drop_macro_columns,
@@ -323,11 +361,34 @@ class DataManager:
                     f"Dataset '{exp_config.dataset_name}' not found for export."
                 )
 
+    @staticmethod
+    def _remove_stale_year_partitions(output_dir: Path, base_name: str) -> None:
+        """
+        Deletes year partitions of `base_name` left by a previous run, so a re-run
+        with fewer years does not leave orphans. Only files this exporter could
+        have produced are removed (``<base>_YYYY.parquet`` and the legacy
+        ``<base>_(YYYY,).parquet``), never another export sharing the prefix.
+        """
+        pattern = re.compile(
+            rf"^{re.escape(base_name)}_(\d{{4}}|\(\d{{4}},\))\.parquet$"
+        )
+        for f in output_dir.glob(f"{base_name}_*.parquet"):
+            if pattern.match(f.name):
+                logger.info(f"Removing stale partition file: {f}")
+                f.unlink()
+
     def _export_parquet_partitioned_by_year(
         self, df, output_dir, base_name, dataset_name
     ):
         date_col = self._ingestion_metadata[dataset_name]["date_column"]
-        for year, df_year in df.group_by(df[date_col].dt.year()):
+        self._remove_stale_year_partitions(output_dir, base_name)
+        for (year,), df_year in df.group_by(
+            pl.col(date_col).dt.year(), maintain_order=True
+        ):
+            if not isinstance(year, int):
+                raise TypeError(
+                    f"Expected an integer year partition key, got {year!r} ({type(year)})."
+                )
             path = output_dir / f"{base_name}_{year}.parquet"
             df_year.write_parquet(path)
 
@@ -341,7 +402,12 @@ class DataManager:
             .to_series()
             .to_list()
         )
+        self._remove_stale_year_partitions(output_dir, base_name)
         for year in years:
+            if not isinstance(year, int):
+                raise TypeError(
+                    f"Expected an integer year partition key, got {year!r} ({type(year)})."
+                )
             path = output_dir / f"{base_name}_{year}.parquet"
             ldf.filter(pl.col(date_col).dt.year() == year).sink_parquet(path)
 

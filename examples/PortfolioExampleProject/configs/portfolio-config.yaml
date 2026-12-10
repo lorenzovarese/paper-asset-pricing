@@ -35,6 +35,7 @@ input_data:
     date_column: "date" # Column name for dates in the CSV.
     return_column: "rf" # Column name for the risk-free rate in the CSV.
     date_format: "%Y%m%d" # The date format to use for parsing.
+    rf_frequency: "annual" # risk_free.csv holds annualized rates (~0.04).
 
   # Optional: Specifies a market index for benchmark comparison in plots and reports.
   market_benchmark:
@@ -46,12 +47,13 @@ input_data:
   # Optional: Specifies the file containing the market capitalization (or other value metric)
   # for value-weighting schemes. This section is commented out because this example
   # only runs equal-weighted strategies, but it shows how it would be configured.
-  # company_values_weights:
-  #   file_name: "company_values.csv"
+  # company_value_weights:
+  #   file_name: "company_values_weights.csv"
   #   date_column: "date"
   #   id_column: "permno"
-  #   value_weight_col: "mvel1" # The column containing the weighting values.
-  #   date_format: "%Y-%m-%d"
+  #   value_weight_col: "market_cap" # Must match the CSV header (the default is "market_value").
+  #   date_format: "%Y%m%d"
+  #   observation_lag_months: 1 # Market cap observed at 'date' weights the next month's return.
 
   # --- Analysis and Metrics ---
 
@@ -86,7 +88,7 @@ portfolio_strategies:
 
 # The following strategies are commented out but show how to configure
 # value-weighted portfolios. To run them, you would need to uncomment them
-# and also provide the 'company_values_weights' dataset configuration above.
+# and also provide the 'company_value_weights' dataset configuration above.
 # - name: "VAL90"
 #   weighting_scheme: "value" # Stocks are weighted by their market cap.
 #   long_quantiles: [0.9, 1.0]

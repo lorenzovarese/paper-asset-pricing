@@ -1,3 +1,5 @@
+import re
+import numpy as np
 import polars as pl
 import logging
 from pathlib import Path
@@ -14,6 +16,7 @@ from paper_model.evaluation.metrics import (
     mean_squared_error,
     r2_out_of_sample,
     r2_adj_out_of_sample,
+    r2_oos_from_sums,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,8 @@ class ModelManager:
         self.models: Dict[str, BaseModel] = {}
         self.all_evaluation_results: Dict[str, List[Dict[str, Any]]] = {}
         self.all_prediction_results: Dict[str, List[pl.DataFrame]] = {}
+        # Per model: sums over ALL test observations for the pooled R²_oos.
+        self.pooled_sums: Dict[str, Dict[str, float]] = {}
         self._project_root: Path | None = None
         self._all_data_columns: List[str] = []
 
@@ -69,7 +74,11 @@ class ModelManager:
                     df = df.with_columns(
                         [pl.col(c).cast(pl.Float32) for c in float64_cols]
                     )
-                self._cached_full_data = df
+                if df[input_conf.date_column].dtype != pl.Date:
+                    df = df.with_columns(pl.col(input_conf.date_column).cast(pl.Date))
+                self._cached_full_data = df.sort(
+                    input_conf.date_column, input_conf.id_column
+                )
             return self._cached_full_data
 
         # --- Logic for year-splitted data ---
@@ -131,12 +140,22 @@ class ModelManager:
         all_months = set()
 
         if input_conf.splitted == "year":
-            files = sorted(
-                list(processed_dir.glob(f"{input_conf.dataset_name}_*.parquet"))
+            candidates = sorted(
+                processed_dir.glob(f"{input_conf.dataset_name}_*.parquet")
             )
-            if not files:
+            if not candidates:
                 raise FileNotFoundError(
                     f"No data files found for dataset '{input_conf.dataset_name}' in {processed_dir}"
+                )
+            year_file = re.compile(
+                rf"^{re.escape(input_conf.dataset_name)}_\d{{4}}\.parquet$"
+            )
+            files = [f for f in candidates if year_file.match(f.name)]
+            if not files:
+                raise FileNotFoundError(
+                    f"Found files for dataset '{input_conf.dataset_name}' in {processed_dir}, "
+                    f"but none named '{input_conf.dataset_name}_<YYYY>.parquet': "
+                    f"{[f.name for f in candidates]}"
                 )
             # Get schema from the first file
             schema = pl.read_parquet_schema(files[0])
@@ -230,6 +249,7 @@ class ModelManager:
             self.models[model_name] = model_class(model_name, final_model_config_dict)
             self.all_evaluation_results[model_name] = []
             self.all_prediction_results[model_name] = []
+            self.pooled_sums[model_name] = {"ss_res": 0.0, "ss_tot": 0.0, "n": 0}
             logger.info(
                 f"Initialized model: '{model_name}' with {len(resolved_features)} features."
             )
@@ -245,11 +265,18 @@ class ModelManager:
             + eval_config.testing_month
         )
         if len(unique_months) < total_window_months:
-            logger.error(
+            raise ValueError(
                 f"Not enough data for the rolling window configuration. "
                 f"Need {total_window_months} months, but have {len(unique_months)}."
             )
-            return
+
+        if eval_config.step_month > eval_config.testing_month:
+            logger.warning(
+                f"'step_month' ({eval_config.step_month}) > 'testing_month' "
+                f"({eval_config.testing_month}): "
+                f"{eval_config.step_month - eval_config.testing_month} month(s) between "
+                "consecutive test windows are never tested."
+            )
 
         logger.info(
             f"Starting rolling window evaluation with {len(unique_months)} total months."
@@ -272,11 +299,25 @@ class ModelManager:
             # Load data just for this window
             window_data = self._get_data_for_window(window_start_date, window_end_date)
             if window_data.is_empty():
-                logger.warning(
-                    f"Skipping window starting {window_start_date.strftime('%Y-%m')} due to no data."
+                raise ValueError(
+                    f"Window {window_start_date.strftime('%Y-%m')} to "
+                    f"{window_end_date.strftime('%Y-%m')} has no data."
                 )
-                window_start_idx += eval_config.step_month
-                continue
+            dup_mask = window_data.select([date_col, id_col]).is_duplicated()
+            if dup_mask.any():
+                examples = (
+                    window_data.filter(dup_mask)
+                    .select([date_col, id_col])
+                    .unique()
+                    .head(5)
+                    .to_dicts()
+                )
+                raise ValueError(
+                    f"Duplicate ({date_col}, {id_col}) keys in window "
+                    f"{window_start_date.strftime('%Y-%m')} to "
+                    f"{window_end_date.strftime('%Y-%m')}: {int(dup_mask.sum())} rows. "
+                    f"Examples: {examples}"
+                )
 
             # Define specific dates for train/val/test sets
             train_start_date = unique_months[window_start_idx]
@@ -300,33 +341,35 @@ class ModelManager:
                 f"{test_end_date.strftime('%Y-%m')}"
             )
 
-            # Filter the window_data to get the specific sets
+            # Filter on a month key: window bounds are month starts while raw
+            # dates are usually month ends, so filtering raw dates would drop
+            # the last month of each range.
+            month_key = window_data.get_column(date_col).dt.truncate("1mo")
             train_data = window_data.filter(
-                pl.col(date_col).is_between(train_start_date, train_end_date)
+                month_key.is_between(train_start_date, train_end_date)
             )
 
             validation_data = None
             if eval_config.validation_month > 0:
                 validation_data = window_data.filter(
-                    pl.col(date_col).is_between(
-                        validation_start_date, validation_end_date
-                    )
+                    month_key.is_between(validation_start_date, validation_end_date)
                 )
 
+            window_desc = (
+                f"train {train_start_date.strftime('%Y-%m')}..{train_end_date.strftime('%Y-%m')}, "
+                f"test {test_start_date.strftime('%Y-%m')}..{test_end_date.strftime('%Y-%m')}"
+            )
             for model_name, model_instance in self.models.items():
                 try:
                     if train_data.is_empty():
-                        logger.warning(
-                            f"Skipping model '{model_name}' due to empty training data."
-                        )
-                        continue
+                        raise ValueError("training data is empty.")
 
                     model_instance.train(train_data, validation_data)
 
                     for test_month_idx in range(validation_end_idx, test_end_idx):
                         current_month = unique_months[test_month_idx]
                         monthly_test_data = window_data.filter(
-                            pl.col(date_col).dt.truncate("1mo") == current_month
+                            month_key == current_month
                         )
                         if monthly_test_data.is_empty():
                             continue
@@ -339,10 +382,18 @@ class ModelManager:
                             {"y_true": y_true_month, "y_pred": y_pred_month}
                         ).drop_nulls()
                         if aligned_df.is_empty():
+                            logger.warning(
+                                f"Model '{model_name}' produced no non-null predictions "
+                                f"for {current_month.strftime('%Y-%m')}."
+                            )
                             continue
 
-                        y_true_np = aligned_df["y_true"].to_numpy()
-                        y_pred_np = aligned_df["y_pred"].to_numpy()
+                        y_true_np = aligned_df["y_true"].to_numpy().astype(np.float64)
+                        y_pred_np = aligned_df["y_pred"].to_numpy().astype(np.float64)
+                        sums = self.pooled_sums[model_name]
+                        sums["ss_res"] += float(np.sum((y_true_np - y_pred_np) ** 2))
+                        sums["ss_tot"] += float(np.sum(y_true_np**2))
+                        sums["n"] += int(y_true_np.size)
                         n_predictors = len(model_instance.config["feature_columns"])
 
                         monthly_metrics = {
@@ -375,12 +426,25 @@ class ModelManager:
                         self._save_checkpoint(model_instance, train_end_date)
 
                 except Exception as e:
-                    logger.error(
-                        f"Error running model '{model_name}' in window ending {train_end_date.strftime('%Y-%m')}: {e}",
-                        exc_info=True,
-                    )
+                    raise RuntimeError(
+                        f"Model '{model_name}' failed in window {window_desc}: {e}"
+                    ) from e
 
             window_start_idx += eval_config.step_month
+
+    def _check_predictions_were_produced(self) -> None:
+        """Fail if a model that should save predictions produced none (fail fast)."""
+        for name, model_instance in self.models.items():
+            if not model_instance.config.get("save_prediction_results"):
+                continue
+            preds = self.all_prediction_results.get(name, [])
+            n_valid = sum(
+                df.get_column("predicted_ret").drop_nulls().len() for df in preds
+            )
+            if n_valid == 0:
+                raise RuntimeError(
+                    f"Model '{name}' has 'save_prediction_results: true' but produced no predictions."
+                )
 
     def _save_checkpoint(self, model_instance: BaseModel, date: Any) -> None:
         if self._project_root is None:
@@ -408,13 +472,31 @@ class ModelManager:
         for name, results in self.all_evaluation_results.items():
             if results:
                 reporter.save_metrics_to_parquet(name, results)
-                agg_metrics = {}
                 df = pl.DataFrame(results)
+                sums = self.pooled_sums.get(
+                    name, {"ss_res": 0.0, "ss_tot": 0.0, "n": 0}
+                )
+                # Pooled over all test observations (GKX-style); the monthly
+                # statistics below are averages of per-month values.
+                agg_metrics: Dict[str, Any] = {
+                    "pooled_r2_oos": r2_oos_from_sums(sums["ss_res"], sums["ss_tot"]),
+                    "n_test_obs": int(sums["n"]),
+                    "n_test_months": df.height,
+                }
                 for metric in self.config.evaluation.metrics:
                     if metric in df.schema.names():
-                        agg_metrics[f"avg_{metric}"] = df.get_column(metric).mean()
-                        agg_metrics[f"std_{metric}"] = df.get_column(metric).std()
+                        agg_metrics[f"avg_monthly_{metric}"] = df.get_column(
+                            metric
+                        ).mean()
+                        agg_metrics[f"std_monthly_{metric}"] = df.get_column(
+                            metric
+                        ).std()
                 reporter.generate_text_report(name, agg_metrics)
+                summary_path = eval_dir / f"{name}_summary.parquet"
+                pl.DataFrame([{"model": name, **agg_metrics}]).write_parquet(
+                    summary_path
+                )
+                logger.info(f"Saved summary metrics for '{name}' to {summary_path}")
 
         for name, preds_list in self.all_prediction_results.items():
             if preds_list:
@@ -444,6 +526,8 @@ class ModelManager:
 
         logger.info("--- Running Rolling Window Evaluation ---")
         self._run_rolling_window_evaluation(unique_months)
+
+        self._check_predictions_were_produced()
 
         logger.info("--- Exporting Results ---")
         self._export_results()

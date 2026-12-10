@@ -193,3 +193,55 @@ def test_load_config_with_run_script(tmp_path, valid_config_dict):
     assert isinstance(script_config, RunScriptConfig)
     assert script_config.script == "my_script.py"
     assert script_config.function_name == "process"
+
+
+# --- strict configs ---
+
+
+def test_unknown_top_level_key_raises(tmp_path, valid_config_dict):
+    valid_config_dict["exprot"] = []
+    p = tmp_path / "data-config.yaml"
+    p.write_text(yaml.dump(valid_config_dict))
+    with pytest.raises(ValueError, match="exprot"):
+        load_config(p)
+
+
+def test_unknown_nested_key_raises(tmp_path, valid_config_dict):
+    valid_config_dict["wrangling_pipeline"][1]["period"] = 1
+    p = tmp_path / "data-config.yaml"
+    p.write_text(yaml.dump(valid_config_dict))
+    with pytest.raises(ValueError, match="period"):
+        load_config(p)
+
+
+def test_firm_id_column_is_alias_of_id_column(valid_config_dict):
+    ing = valid_config_dict["ingestion"][0]
+    ing["firm_id_column"] = ing.pop("id_column")
+    cfg = DataConfig.model_validate(valid_config_dict)
+    assert cfg.ingestion[0].id_column == "permno"
+
+
+def test_id_column_and_firm_id_column_together_raise(valid_config_dict):
+    valid_config_dict["ingestion"][0]["firm_id_column"] = "permco"
+    with pytest.raises(ValidationError, match="only one"):
+        DataConfig.model_validate(valid_config_dict)
+
+
+# --- CSV options ---
+
+
+def test_csv_options_defaults_and_overrides(valid_config_dict):
+    import polars as pl
+
+    cfg = DataConfig.model_validate(valid_config_dict).ingestion[0]
+    assert cfg.infer_schema_length is None
+    assert "" in cfg.null_values and "NA" in cfg.null_values
+    valid_config_dict["ingestion"][0]["schema_overrides"] = {"ret": "Float64"}
+    cfg = DataConfig.model_validate(valid_config_dict).ingestion[0]
+    assert cfg.polars_schema_overrides() == {"ret": pl.Float64}
+
+
+def test_csv_schema_overrides_rejects_unknown_dtype(valid_config_dict):
+    valid_config_dict["ingestion"][0]["schema_overrides"] = {"ret": "Floaty"}
+    with pytest.raises(ValidationError, match="Unknown polars dtype 'Floaty'"):
+        DataConfig.model_validate(valid_config_dict)

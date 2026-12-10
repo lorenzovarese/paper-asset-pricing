@@ -411,7 +411,7 @@ wrangling_pipeline:
   # so it is not available here for interactions. The new dummy columns
   # (e.g., 'sic2_10', 'sic2_11', etc.) would need to be added to this list
   # if you wish to create interactions with them.
-  drop_macro_columns: true # Keep original macro columns for the baseline model
+  drop_macro_columns: true # Drop the original macro columns after building the interactions (false keeps them)
   output_name: "data_with_interactions"
   use_lazy_engine: true
 

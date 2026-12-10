@@ -149,6 +149,32 @@ def _configure_project_logging(project_root: Path, log_file_name: str, level: st
     # the final success message and errors to console via typer.secho.
 
 
+def _force_refusal_reason(project_path: Path) -> str | None:
+    """
+    Returns why `paper init --force` must not delete `project_path`, or None if it may.
+    """
+    cwd = Path.cwd().resolve()
+    home = Path.home().resolve()
+    if project_path.parent == project_path:
+        return "it is a filesystem root."
+    if project_path == home:
+        return "it is your home directory."
+    if cwd == project_path:
+        return "it is the current working directory."
+    if cwd.is_relative_to(project_path):
+        return "it contains the current working directory."
+    is_empty = not any(project_path.iterdir())
+    is_paper_project = (
+        project_path / CONFIGS_DIR_NAME / DEFAULT_PROJECT_CONFIG_NAME
+    ).is_file()
+    if not is_empty and not is_paper_project:
+        return (
+            f"it is not empty and does not look like a P.A.P.E.R project "
+            f"('{CONFIGS_DIR_NAME}/{DEFAULT_PROJECT_CONFIG_NAME}' is missing)."
+        )
+    return None
+
+
 @app.command()
 def init(
     project_name: str = typer.Argument(
@@ -169,6 +195,15 @@ def init(
     project_path = Path(project_name).resolve()
 
     if project_path.exists():
+        if force and project_path.is_dir():
+            refusal = _force_refusal_reason(project_path)
+            if refusal:
+                typer.secho(
+                    f"Error: Refusing to use --force on '{project_path}': {refusal}",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(code=1)
         if project_path.is_file():
             typer.secho(
                 f"Error: A file named '{project_path.name}' already exists.",
@@ -689,6 +724,10 @@ EXCLUDED_EXTENSIONS = {
     ".json",
     ".xlsx",
     ".xls",
+    # Model binaries: large, and may embed training data.
+    ".joblib",
+    ".pt",
+    ".pkl",
 }
 EXCLUDED_DIRS = {"__pycache__", ".pytest_cache", ".venv", ".git"}
 EXCLUDED_FILES = {
@@ -699,6 +738,48 @@ EXCLUDED_FILES = {
     ".gitkeep",
     LOG_FILE_NAME,
 }
+
+
+ZENODO_JSON_TIMEOUT = 60  # seconds, for JSON API calls
+ZENODO_UPLOAD_TIMEOUT = 600  # seconds, for the archive upload
+
+
+def _is_excluded_file_name(name: str) -> bool:
+    # .env, .env.local, .env.production, ...: may contain secrets.
+    return name in EXCLUDED_FILES or name.startswith(".env")
+
+
+def _find_credentials_in_configs(project_root: Path) -> list[str]:
+    """
+    Returns the config files (relative paths) under `configs/` that contain a
+    `wrds_credentials` mapping with a non-empty `user` or `password`, or that
+    cannot be parsed (and so cannot be checked).
+    """
+
+    def has_credentials(node: Any) -> bool:
+        if isinstance(node, dict):
+            creds = node.get("wrds_credentials")
+            if isinstance(creds, dict) and (creds.get("user") or creds.get("password")):
+                return True
+            return any(has_credentials(v) for v in node.values())
+        if isinstance(node, list):
+            return any(has_credentials(v) for v in node)
+        return False
+
+    offending: list[str] = []
+    configs_dir = project_root / CONFIGS_DIR_NAME
+    if not configs_dir.is_dir():
+        return offending
+    for cfg in sorted([*configs_dir.rglob("*.yaml"), *configs_dir.rglob("*.yml")]):
+        rel = str(cfg.relative_to(project_root))
+        try:
+            content = yaml.safe_load(cfg.read_text())
+        except yaml.YAMLError:
+            offending.append(f"{rel} (could not be parsed, so it could not be checked)")
+            continue
+        if has_credentials(content):
+            offending.append(rel)
+    return offending
 
 
 def _create_archive(project_root: Path, archive_path: Path) -> int:
@@ -714,7 +795,7 @@ def _create_archive(project_root: Path, archive_path: Path) -> int:
         for file_path in project_root.rglob("*"):
             if (
                 file_path.is_file()
-                and file_path.name not in EXCLUDED_FILES
+                and not _is_excluded_file_name(file_path.name)
                 and file_path.suffix.lower() not in EXCLUDED_EXTENSIONS
                 and not any(d in file_path.parts for d in EXCLUDED_DIRS)
             ):
@@ -797,6 +878,25 @@ def publish_to_zenodo(
     except typer.Exit:
         raise
 
+    # --- Refuse to archive credentials (before any prompt or HTTP call) ---
+    offending = _find_credentials_in_configs(project_root)
+    if offending:
+        typer.secho(
+            "Error: refusing to publish. These config files contain a "
+            "'wrds_credentials' mapping with a non-empty 'user' or 'password', "
+            "which would be uploaded to Zenodo:",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        for rel in offending:
+            typer.secho(f"  - {rel}", err=True)
+        typer.secho(
+            "Remove the credentials from the config (e.g. use environment variables "
+            "or ~/.pgpass for WRDS) and run the command again.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
     # We only need basic metadata. The user will complete the rest online.
     metadata = {
         "title": project_config.get("project_name", project_root.name),
@@ -840,7 +940,12 @@ def publish_to_zenodo(
         typer.secho("\nUploading to Zenodo as a draft...", fg=typer.colors.BLUE)
 
         # Step 1: Create a new deposition
-        r = requests.post(f"{base_url}/deposit/depositions", json={}, headers=headers)
+        r = requests.post(
+            f"{base_url}/deposit/depositions",
+            json={},
+            headers=headers,
+            timeout=ZENODO_JSON_TIMEOUT,
+        )
         r.raise_for_status()
         deposition_data = r.json()
         deposition_id = deposition_data["id"]
@@ -853,7 +958,10 @@ def publish_to_zenodo(
         # Step 2: Upload the archive
         with open(archive_path, "rb") as fp:
             r = requests.put(
-                f"{bucket_url}/{archive_path.name}", data=fp, headers=headers
+                f"{bucket_url}/{archive_path.name}",
+                data=fp,
+                headers=headers,
+                timeout=ZENODO_UPLOAD_TIMEOUT,
             )
             r.raise_for_status()
         typer.secho("✓ Uploaded project archive.", fg=typer.colors.GREEN)
@@ -864,6 +972,7 @@ def publish_to_zenodo(
             f"{base_url}/deposit/depositions/{deposition_id}",
             json=metadata_payload,
             headers=headers,
+            timeout=ZENODO_JSON_TIMEOUT,
         )
         r.raise_for_status()
         typer.secho(

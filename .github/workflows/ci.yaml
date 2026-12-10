@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [3.11]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
@@ -22,24 +22,17 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: "pip"
+          enable-cache: true
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest pytest-cov
-          pip install -e ./paper-data
-          pip install -e ./paper-model
-          pip install -e ./paper-portfolio
-          pip install -e ./paper-asset-pricing
+      - name: Install dependencies from the lock file
+        run: uv sync --all-packages --frozen --python ${{ matrix.python-version }}
 
       - name: Run tests and generate coverage report
         run: |
-          pytest \
+          uv run --frozen pytest -p no:cacheprovider \
             --cov=paper-data \
             --cov=paper-model \
             --cov=paper-portfolio \

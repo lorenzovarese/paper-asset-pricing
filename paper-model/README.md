@@ -4,7 +4,7 @@
 [![PyPI version](https://badge.fury.io/py/paper-model.svg)](https://badge.fury.io/py/paper-model)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/release/python-3110/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 `paper-model` is a powerful and extensible component of the P.A.P.E.R (Platform for Asset Pricing Experimentation and Research) toolchain. It is the engine for implementing, training, evaluating, and managing a wide array of asset pricing models, from classic linear regressions to deep neural networks.
 
@@ -28,6 +28,7 @@ Its primary objective is to bridge the gap between the clean, processed data fro
 *   **Rigorous Model Evaluation:** 📊
     *   Implements a standard rolling-window methodology for true out-of-sample testing.
     *   Calculates standard asset pricing metrics like out-of-sample R² (`r2_oos`) and Mean Squared Error (`mse`).
+    *   Reports the **pooled** out-of-sample R² over all test observations (`pooled_r2_oos`, as in Gu, Kelly and Xiu, 2020) alongside averages of the monthly metrics (`avg_monthly_<metric>`, `std_monthly_<metric>`).
     *   Generates detailed evaluation reports and time-series metrics for each model.
 *   **Reproducible, Configuration-Driven Workflow:** 📝
     *   Define all aspects of the modeling pipeline—data inputs, evaluation windows, and all model specifications—declaratively in a single `models-config.yaml` file.
@@ -99,8 +100,23 @@ The `models-config.yaml` file is the heart of `paper-model`. It defines the enti
 
 ### Top-Level Configuration
 
-*   **`input_data`**: Specifies the dataset name and key column identifiers.
-*   **`evaluation`**: Defines the rolling window structure (`train_month`, `validation_month`, `testing_month`, `step_month`) and the list of metrics to compute (e.g., `r2_oos`, `mse`).
+*   **`input_data`**: Specifies the dataset name and key column identifiers. `risk_free_rate_col` is accepted for backward compatibility but unused (deprecated).
+*   **`evaluation`**: Defines the rolling window structure (`train_month`, `validation_month`, `testing_month`, `step_month`) and the list of metrics to compute (`mse`, `r2_oos`, `r2_adj_oos`). `step_month` must be `>= testing_month` (otherwise test windows overlap); a larger step leaves months untested and logs a warning.
+
+Unknown keys anywhere in the file are a validation error.
+
+### How the rolling window works
+
+*   Windows are **rolling** (fixed length), not expanding. Train, validation and test ranges are whole calendar months: a row belongs to a month by its date truncated to the month, so month-end dates are handled correctly.
+*   Each `(date, id)` pair must be unique in the data; duplicates are an error.
+*   **Hyperparameter tuning**: parameters given as lists are tuned on the validation months; scalar parameters are fixed. The model with the selected parameters is then **refit on the training months only** (the neural network likewise trains on the training months and uses validation only for early stopping, restoring the weights of the best validation epoch).
+*   **Fail fast**: any error in any model or window stops the run with a non-zero exit code, and so do too few months for one window, a window or training set without data, and a model with `save_prediction_results: true` that produced no predictions.
+
+### Outputs
+
+*   `models/evaluations/<model>_evaluation_report.txt` and `<model>_summary.parquet`: `pooled_r2_oos` (1 − Σ(y − ŷ)² / Σy² over all test observations), `n_test_obs`, `n_test_months`, and `avg_monthly_<metric>` / `std_monthly_<metric>`.
+*   `models/evaluations/<model>_evaluation_metrics.parquet`: one row per test month.
+*   `models/predictions/<model>_predictions.parquet`: `date`, id, `predicted_ret`, `actual_ret` per firm-month.
 
 ### Model Configuration
 
@@ -155,8 +171,8 @@ We welcome contributions to `paper-model`! If you have suggestions for new model
 
 ---
 
-## 📄 License
+## License
 
-`paper-model` is distributed under the MIT License. See the `LICENSE` file for more information.
+`paper-model` is licensed under the Apache License, Version 2.0. See `LICENSE` and `NOTICE`. Releases up to 0.1.1 were distributed under the MIT License and remain available under those terms.
 
 ---

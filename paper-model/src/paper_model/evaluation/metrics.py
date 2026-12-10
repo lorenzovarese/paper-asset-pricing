@@ -23,9 +23,19 @@ def r2_out_of_sample(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     R²_oos = 1 - (Σ(y_true_i - y_pred_i)^2) / (Σ(y_true_i)^2)
     """
     assert len(y_true) == len(y_pred), "y_true and y_pred must have the same length."
-    ss_res = np.sum((y_true - y_pred) ** 2)
-    ss_tot = np.sum(y_true**2)
+    yt = np.asarray(y_true, dtype=np.float64)
+    yp = np.asarray(y_pred, dtype=np.float64)
+    ss_res = np.sum((yt - yp) ** 2)
+    ss_tot = np.sum(yt**2)
+    return r2_oos_from_sums(float(ss_res), float(ss_tot))
 
+
+def r2_oos_from_sums(ss_res: float, ss_tot: float) -> float:
+    """
+    R²_oos from accumulated sums, R²_oos = 1 - ss_res / ss_tot, with
+    ss_res = Σ(y - ŷ)² and ss_tot = Σy². Used for the pooled statistic over all
+    test observations (as in Gu, Kelly and Xiu, 2020).
+    """
     if ss_tot == 0:
         # If true values are all zero:
         # If predictions are also all zero, then ss_res is 0, R2 is 1.0 (perfect prediction of zeros).

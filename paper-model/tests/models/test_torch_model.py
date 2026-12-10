@@ -131,13 +131,14 @@ def test_train_raises_error_without_validation_data(base_config, sample_data):
         model.train(train_df, validation_data=pl.DataFrame())
 
 
-def test_train_handles_empty_data(base_config, sample_data, caplog):
+def test_train_handles_empty_data(base_config, sample_data):
+    """No clean training data fails fast instead of silently skipping."""
     _, val_df, _ = sample_data
     empty_df = pl.DataFrame({"feat1": [], "feat2": [], "ret": []})
     model = TorchModel(name="test_nn", config=base_config)
 
-    model.train(empty_df, val_df)
-    assert "Skipped training: not enough clean data" in caplog.text
+    with pytest.raises(ValueError, match="no clean"):
+        model.train(empty_df, val_df)
     assert model.model is None
 
 
@@ -224,9 +225,9 @@ def test_predict_with_trained_model(base_config, sample_data):
     expected = pl.Series(
         "ret_predicted",
         [0.5, 0.6, 0.7],
-        dtype=pl.Float32,  # Adjust dtype as needed
+        dtype=pl.Float64,  # predictions are returned as float64
     )
-    assert_series_equal(predictions, expected, check_names=False)
+    assert_series_equal(predictions, expected, check_names=False, check_exact=False)
 
 
 def test_r2_out_of_sample_logic():
@@ -250,3 +251,114 @@ def test_r2_out_of_sample_logic():
     y_true_zero = np.array([0, 0, 0])
     assert r2_out_of_sample(y_true_zero, np.array([0, 0, 0])) == 1.0
     assert r2_out_of_sample(y_true_zero, np.array([0.1, 0, 0])) == -np.inf
+
+
+# --- early stopping restores the best epoch's weights ---
+
+
+def _loaders(sample_data, batch_size=4):
+    from torch.utils.data import DataLoader, TensorDataset
+
+    train_df, val_df, _ = sample_data
+
+    def loader(df):
+        X = torch.tensor(df.select(["feat1", "feat2"]).to_numpy(), dtype=torch.float32)
+        y = torch.tensor(df["ret"].to_numpy(), dtype=torch.float32).view(-1, 1)
+        return DataLoader(TensorDataset(X, y), batch_size=batch_size)
+
+    return loader(train_df), loader(val_df)
+
+
+def test_train_single_net_restores_best_epoch(base_config, sample_data, monkeypatch):
+    config = {**base_config, "epochs": 10, "patience": 2}
+    model = TorchModel(name="m1", config=config)
+    scripted = iter([3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    snapshots = []
+
+    def fake_val_loss(net, val_loader, loss_fn):
+        snapshots.append({k: v.clone() for k, v in net.state_dict().items()})
+        return next(scripted)
+
+    monkeypatch.setattr(model, "_validation_loss", fake_val_loss)
+    train_loader, val_loader = _loaders(sample_data)
+    net = model._train_single_net(train_loader, val_loader, 2, 0.0, 0.1, 0)
+
+    # stopped after 2 non-improving epochs (epochs 4 and 5)
+    assert len(snapshots) == 5
+    best = snapshots[2]
+    final = net.state_dict()
+    for k in best:
+        assert torch.equal(final[k], best[k]), k
+    assert not all(torch.equal(snapshots[-1][k], best[k]) for k in best)
+
+
+def test_validation_loss_is_weighted_by_batch_size(base_config):
+    from torch.utils.data import DataLoader, TensorDataset
+
+    model = TorchModel(name="m1", config=base_config)
+
+    class Zero(torch.nn.Module):
+        def forward(self, x):
+            return torch.zeros(x.shape[0], 1)
+
+    # 5 targets: batches of 4 (all 1.0) and 1 (value 3.0) -> per-sample MSE mean = (4*1 + 9)/5
+    y = torch.tensor([1.0, 1.0, 1.0, 1.0, 3.0]).view(-1, 1)
+    X = torch.zeros(5, 2)
+    loader = DataLoader(TensorDataset(X, y), batch_size=4)
+    loss = model._validation_loss(Zero(), loader, torch.nn.MSELoss())
+    assert loss == pytest.approx(13.0 / 5)
+
+
+# --- no stale model survives a failed train ---
+
+
+@pytest.mark.parametrize("failing", ["no_clean_rows", "missing_validation"])
+def test_failed_train_does_not_keep_previous_model(base_config, sample_data, failing):
+    train_df, val_df, _ = sample_data
+    config = {**base_config, "epochs": 1, "n_ensembles": 1}
+    model = TorchModel(name="stale", config=config)
+    model.train(train_df, val_df)
+    assert model.model is not None
+    old_scaler = model.scaler
+
+    with pytest.raises(ValueError):
+        if failing == "no_clean_rows":
+            model.train(
+                train_df.with_columns(pl.lit(None, dtype=pl.Float64).alias("ret")),
+                val_df,
+            )
+        else:
+            model.train(train_df, None)
+    assert model.model is None
+    assert model.scaler is not old_scaler
+
+
+# --- predictions align by position, not by a (date, id) join ---
+
+
+def test_predict_aligns_rows_by_position(base_config, sample_data):
+    train_df, val_df, _ = sample_data
+    model = TorchModel(
+        name="align", config={**base_config, "epochs": 1, "n_ensembles": 1}
+    )
+    model.train(train_df, val_df)
+    data = pl.DataFrame(
+        {
+            "date": [
+                "2020-03-31",
+                "2020-02-29",
+                "2020-03-31",
+                "2020-02-29",
+                "2020-02-29",
+            ],
+            "permno": [3, 1, 1, 2, 2],
+            "feat1": [0.3, None, 0.1, 0.2, 0.9],
+            "feat2": [0.6, 0.4, None, 0.5, 0.1],
+        }
+    )
+    preds = model.predict(data)
+    assert preds.len() == data.height
+    assert preds.is_null().to_list() == [False, True, True, False, False]
+    for i in (0, 3, 4):
+        single = model.predict(data[i])
+        assert preds[i] == pytest.approx(single[0], rel=1e-5)

@@ -1,7 +1,7 @@
 import polars as pl
 import numpy as np
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sklearn.linear_model import (  # type: ignore
     LinearRegression,
@@ -14,6 +14,7 @@ from sklearn.ensemble import (  # type: ignore
     GradientBoostingRegressor,
     HistGradientBoostingRegressor,
 )
+from sklearn.base import clone  # type: ignore
 from sklearn.pipeline import Pipeline  # type: ignore
 from sklearn.preprocessing import StandardScaler, SplineTransformer  # type: ignore
 from sklearn.compose import ColumnTransformer  # type: ignore
@@ -23,7 +24,7 @@ from sklearn.model_selection import GridSearchCV, PredefinedSplit  # type: ignor
 
 from group_lasso import GroupLasso  # type: ignore
 
-from .base import BaseModel
+from .base import BaseModel, predict_by_position
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,34 @@ class SklearnModel(BaseModel[Pipeline]):
 
         return Pipeline(steps)
 
+    @staticmethod
+    def _split_hyperparameters(
+        model_config: Dict[str, Any], param_map: Dict[str, str], grid_prefix: str
+    ) -> Tuple[Dict[str, List[Any]], Dict[str, Any]]:
+        """
+        Splits tunable hyperparameters into a grid (list values) and fixed values (scalars).
+
+        Args:
+            model_config: The model configuration.
+            param_map: Config key -> parameter name on the un-wrapped base estimator.
+            grid_prefix: Prefix that the wrapping pipeline adds to the parameter names.
+
+        Returns:
+            (param_grid, fixed_params): `param_grid` keys carry `grid_prefix` and are
+            meant for GridSearchCV; `fixed_params` are meant for `base_model.set_params`.
+        """
+        param_grid: Dict[str, List[Any]] = {}
+        fixed_params: Dict[str, Any] = {}
+        for config_key, param_name in param_map.items():
+            if config_key not in model_config:
+                continue
+            value = model_config[config_key]
+            if isinstance(value, (list, tuple)):
+                param_grid[f"{grid_prefix}{param_name}"] = list(value)
+            else:
+                fixed_params[param_name] = value
+        return param_grid, fixed_params
+
     def train(
         self, train_data: pl.DataFrame, validation_data: Optional[pl.DataFrame] = None
     ) -> None:
@@ -62,6 +91,8 @@ class SklearnModel(BaseModel[Pipeline]):
         Trains the sklearn model. If the configuration specifies multiple hyperparameters,
         it performs a grid search using the validation set.
         """
+        # Never let a previous window's model survive a failed train.
+        self.model = None
         logger.info(f"Training {self.config['type']} model '{self.name}'...")
 
         model_config = self.config
@@ -113,6 +144,7 @@ class SklearnModel(BaseModel[Pipeline]):
         # --- Prepare data ---
         required_cols = [self.target_col] + self.feature_cols
         ps: Optional[PredefinedSplit] = None
+        n_train_clean = 0
 
         initial_rows = train_data.height
         if is_tuning_required:
@@ -123,9 +155,10 @@ class SklearnModel(BaseModel[Pipeline]):
             initial_rows += validation_data.height
             full_train_data = pl.concat([train_data, validation_data])
             clean_data = full_train_data.drop_nulls(subset=required_cols)
-            train_indices = np.full(
-                train_data.drop_nulls(subset=required_cols).height, -1, dtype=int
-            )
+            # Clean training rows come first in `clean_data` (concat order), so
+            # the first `n_train_clean` rows of X/y are the training rows.
+            n_train_clean = train_data.drop_nulls(subset=required_cols).height
+            train_indices = np.full(n_train_clean, -1, dtype=int)
             validation_indices = np.zeros(
                 validation_data.drop_nulls(subset=required_cols).height, dtype=int
             )
@@ -135,35 +168,36 @@ class SklearnModel(BaseModel[Pipeline]):
             clean_data = train_data.drop_nulls(subset=required_cols)
 
         if clean_data.is_empty():
-            logger.warning(
-                f"[{self.name}] Skipped training for this window: "
-                f"No clean data available after dropping nulls from required columns. "
-                f"Initial rows: {initial_rows}, Clean rows: 0. "
+            self.model = None
+            raise ValueError(
+                f"[{self.name}] No clean training rows after dropping nulls from required columns. "
+                f"Initial rows: {initial_rows}. "
                 f"Check for nulls in target '{self.target_col}' or features: {self.feature_cols[:5]}..."
             )
-            self.model = None
-            return
 
         X = clean_data.select(self.feature_cols).to_numpy()
         y = clean_data.select(self.target_col).to_numpy().ravel()
 
         if len(X) < 2:
-            logger.warning(f"Not enough samples to train model '{self.name}'.")
-            return
+            self.model = None
+            raise ValueError(
+                f"[{self.name}] Need at least 2 clean training rows, got {len(X)}."
+            )
 
         # --- Model Fitting ---
         if is_tuning_required:
             if ps is None:
                 raise RuntimeError("PredefinedSplit was not created for tuning.")
             logger.info(f"Starting hyperparameter tuning for '{self.name}'...")
-            param_grid: Dict[str, Any] = {}
             base_model: Any
+            # Maps config keys to parameter names on `base_model`, and the prefix
+            # that `_create_pipeline` adds in front of them.
+            param_map: Dict[str, str]
+            grid_prefix = ""
 
             if model_type == "enet":
-                if isinstance(model_config.get("alpha"), list):
-                    param_grid["model__alpha"] = model_config["alpha"]
-                if isinstance(model_config.get("l1_ratio"), list):
-                    param_grid["model__l1_ratio"] = model_config["l1_ratio"]
+                param_map = {"alpha": "alpha", "l1_ratio": "l1_ratio"}
+                grid_prefix = "model__"
                 if objective == "huber":
                     base_model = SGDRegressor(
                         loss="huber",
@@ -172,33 +206,27 @@ class SklearnModel(BaseModel[Pipeline]):
                         max_iter=model_config.get("max_iter", 1000),
                         tol=1e-3,
                     )
-                    if not isinstance(model_config.get("l1_ratio"), list):
-                        base_model.set_params(l1_ratio=model_config.get("l1_ratio"))
                 else:
                     base_model = ElasticNet(
                         random_state=random_state,
                         max_iter=model_config.get("max_iter", 1000),
                     )
-                    if not isinstance(model_config.get("alpha"), list):
-                        base_model.set_params(alpha=model_config.get("alpha"))
-                    if not isinstance(model_config.get("l1_ratio"), list):
-                        base_model.set_params(l1_ratio=model_config.get("l1_ratio"))
 
             elif model_type == "pcr":
-                param_grid["pcr_pipeline__pca__n_components"] = model_config[
-                    "n_components"
-                ]
+                param_map = {"n_components": "pca__n_components"}
+                grid_prefix = "pcr_pipeline__"
                 regressor = (
                     HuberRegressor() if objective == "huber" else LinearRegression()
                 )
                 base_model = Pipeline([("pca", PCA()), ("regressor", regressor)])
 
             elif model_type == "pls":
-                param_grid["model__n_components"] = model_config["n_components"]
+                param_map = {"n_components": "n_components"}
+                grid_prefix = "model__"
                 base_model = PLSRegression()
 
             elif model_type == "glm":
-                param_grid["regressor__group_reg"] = model_config["alpha"]
+                param_map = {"alpha": "regressor__group_reg"}
                 n_knots = model_config.get("n_knots", 3)
                 degree = 2
                 n_splines = n_knots + degree - 1
@@ -231,37 +259,25 @@ class SklearnModel(BaseModel[Pipeline]):
                         ("regressor", regressor),
                     ]
                 )
-                pipeline = base_model
-                grid_search = GridSearchCV(
-                    estimator=pipeline,
-                    param_grid=param_grid,
-                    cv=ps,
-                    scoring="neg_mean_squared_error",
-                    refit=True,
-                    n_jobs=-1,
-                )
-                grid_search.fit(X, y)
-                logger.info(
-                    f"Best params for '{self.name}': {grid_search.best_params_}"
-                )
-                self.model = grid_search.best_estimator_
-                return
 
             elif model_type == "rf":
-                param_grid["max_depth"] = model_config["max_depth"]
-                param_grid["max_features"] = model_config["max_features"]
+                param_map = {
+                    "n_estimators": "n_estimators",
+                    "max_depth": "max_depth",
+                    "max_features": "max_features",
+                }
                 base_model = RandomForestRegressor(
-                    n_estimators=model_config["n_estimators"],
                     random_state=random_state,
                     n_jobs=-1,
                 )
 
             elif model_type == "gbrt":
                 if model_config.get("use_hist_implementation"):
-                    # This part is fine, it uses .get() which is safe
-                    param_grid["max_iter"] = model_config.get("n_estimators")
-                    param_grid["max_depth"] = model_config.get("max_depth")
-                    param_grid["learning_rate"] = model_config.get("learning_rate")
+                    param_map = {
+                        "n_estimators": "max_iter",
+                        "max_depth": "max_depth",
+                        "learning_rate": "learning_rate",
+                    }
                     loss = "squared_error"
                     if objective == "huber":
                         loss = "absolute_error"
@@ -272,43 +288,49 @@ class SklearnModel(BaseModel[Pipeline]):
                         loss=loss, random_state=random_state
                     )
                 else:
-                    # Only add parameters to the grid if they are lists (i.e., meant for tuning)
-                    if isinstance(model_config.get("n_estimators"), list):
-                        param_grid["n_estimators"] = model_config["n_estimators"]
-                    if isinstance(model_config.get("max_depth"), list):
-                        param_grid["max_depth"] = model_config["max_depth"]
-                    if isinstance(model_config.get("learning_rate"), list):
-                        param_grid["learning_rate"] = model_config["learning_rate"]
-
+                    param_map = {
+                        "n_estimators": "n_estimators",
+                        "max_depth": "max_depth",
+                        "learning_rate": "learning_rate",
+                    }
                     loss = "huber" if objective == "huber" else "squared_error"
-
-                    # Set the non-tuning parameters directly on the base model
                     base_model = GradientBoostingRegressor(
                         loss=loss, random_state=random_state
                     )
-                    if not isinstance(model_config.get("n_estimators"), list):
-                        base_model.set_params(
-                            n_estimators=model_config.get("n_estimators")
-                        )
-                    if not isinstance(model_config.get("max_depth"), list):
-                        base_model.set_params(max_depth=model_config.get("max_depth"))
-                    if not isinstance(model_config.get("learning_rate"), list):
-                        base_model.set_params(
-                            learning_rate=model_config.get("learning_rate")
-                        )
+
+            else:
+                raise ValueError(
+                    f"Hyperparameter tuning is not supported for model type '{model_type}'."
+                )
+
+            param_grid, fixed_params = self._split_hyperparameters(
+                model_config, param_map, grid_prefix
+            )
+            if fixed_params:
+                base_model.set_params(**fixed_params)
 
             pipeline = self._create_pipeline(base_model)
+            # Select hyperparameters on the validation fold, then refit on the
+            # training rows only (consistent with the NN, which trains on the
+            # training set and uses validation only for selection).
             grid_search = GridSearchCV(
                 estimator=pipeline,
                 param_grid=param_grid,
                 cv=ps,
                 scoring="neg_mean_squared_error",
-                refit=True,
+                refit=False,
                 n_jobs=-1,
             )
             grid_search.fit(X, y)
-            logger.info(f"Best params for '{self.name}': {grid_search.best_params_}")
-            self.model = grid_search.best_estimator_
+            best_params = grid_search.best_params_
+            logger.info(f"Best params for '{self.name}': {best_params}")
+            if n_train_clean < 2:
+                raise ValueError(
+                    f"[{self.name}] Need at least 2 clean training rows to refit, got {n_train_clean}."
+                )
+            final_model = clone(pipeline).set_params(**best_params)
+            final_model.fit(X[:n_train_clean], y[:n_train_clean])
+            self.model = final_model
 
         else:
             model_instance: Any
@@ -490,33 +512,12 @@ class SklearnModel(BaseModel[Pipeline]):
                 f"Missing required feature columns for prediction: {missing_cols}"
             )
 
-        data_for_prediction = data.drop_nulls(subset=self.feature_cols)
-
-        if data_for_prediction.is_empty():
-            return pl.Series(
-                name=f"{self.target_col}_predicted",
-                values=[None] * len(data),
-                dtype=pl.Float64,
-            )
-
-        X_pred = data_for_prediction.select(self.feature_cols).to_numpy()
-        predicted_values = self.model.predict(X_pred)
-
-        prediction_df = data_for_prediction.select(
-            [self.config["date_column"], self.config["id_column"]]
-        ).with_columns(
-            pl.Series(name=f"{self.target_col}_predicted", values=predicted_values)
+        return predict_by_position(
+            data,
+            self.feature_cols,
+            f"{self.target_col}_predicted",
+            lambda rows: self.model.predict(rows.select(self.feature_cols).to_numpy()),
         )
-
-        full_predictions = data.select(
-            [self.config["date_column"], self.config["id_column"]]
-        ).join(
-            prediction_df,
-            on=[self.config["date_column"], self.config["id_column"]],
-            how="left",
-        )
-
-        return full_predictions.get_column(f"{self.target_col}_predicted")
 
     def evaluate(self, y_true: pl.Series, y_pred: pl.Series) -> Dict[str, Any]:
         raise NotImplementedError("Evaluation logic is handled by the ModelManager.")

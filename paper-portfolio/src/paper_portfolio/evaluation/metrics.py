@@ -1,23 +1,33 @@
 import polars as pl
 import numpy as np
 import logging
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 
 def annualized_sharpe_ratio(
-    portfolio_returns: pl.Series, risk_free_rate: pl.Series, periods_per_year: int = 12
+    portfolio_returns: pl.Series,
+    risk_free_rate: Optional[pl.Series] = None,
+    periods_per_year: int = 12,
 ) -> float:
     """
     Calculates the annualized Sharpe ratio with robust type checking.
-    Assumes portfolio_returns are monthly and risk_free_rate is annualized.
+
+    Args:
+        portfolio_returns: Per-period (monthly) returns.
+        risk_free_rate: Per-period risk-free rate, in the same frequency and units as
+            `portfolio_returns` (the manager normalizes it to a monthly decimal rate).
+            Pass None for a zero-cost (long-short) portfolio: nothing is subtracted.
+        periods_per_year: Periods per year used to annualize.
     """
     if portfolio_returns.is_empty():
         return np.nan
 
-    # De-annualize the risk-free rate to get the monthly rate before calculating excess returns.
-    monthly_risk_free_rate = risk_free_rate / periods_per_year
-    excess_returns = portfolio_returns - monthly_risk_free_rate
+    if risk_free_rate is None:
+        excess_returns = portfolio_returns
+    else:
+        excess_returns = portfolio_returns - risk_free_rate
 
     # Get the mean and validate its type.
     mean_val = excess_returns.mean()

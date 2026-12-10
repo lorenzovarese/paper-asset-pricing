@@ -121,6 +121,60 @@ def test_lag_columns_raises_error_on_missing_cols(sample_panel_df):
         )
 
 
+@pytest.fixture
+def shuffled_panel_df():
+    """Panel with 2 firms x 3 months, rows deliberately out of order."""
+    return pl.DataFrame(
+        {
+            "date": [
+                date(2023, 3, 31),
+                date(2023, 2, 28),
+                date(2023, 1, 31),
+                date(2023, 2, 28),
+                date(2023, 3, 31),
+                date(2023, 1, 31),
+            ],
+            "id": [1, 2, 1, 1, 2, 2],
+            "x": [13.0, 22.0, 11.0, 12.0, 23.0, 21.0],
+        }
+    )
+
+
+def test_lag_columns_panel_unsorted_input(shuffled_panel_df):
+    """Each lag must be the same firm's previous-month value, whatever the row order."""
+    result = lag_columns(shuffled_panel_df, "date", "id", ["x"], 1, False, False, False)
+    expected = pl.DataFrame(
+        {
+            "date": [date(2023, m, d) for m, d in [(1, 31), (2, 28), (3, 31)]] * 2,
+            "id": [1, 1, 1, 2, 2, 2],
+            "x": [11.0, 12.0, 13.0, 21.0, 22.0, 23.0],
+            "x_lag_1": [None, 11.0, 12.0, None, 21.0, 22.0],
+        }
+    )
+    assert_frame_equal(result, expected)
+
+
+def test_lag_columns_panel_unsorted_input_lead(shuffled_panel_df):
+    """Lead (periods=-1) on unsorted panel uses the same firm's next-month value."""
+    result = lag_columns(
+        shuffled_panel_df, "date", "id", ["x"], -1, False, False, False
+    )
+    assert result["id"].to_list() == [1, 1, 1, 2, 2, 2]
+    assert result["x_lead_1"].to_list() == [12.0, 13.0, None, 22.0, 23.0, None]
+
+
+def test_lag_columns_duplicate_keys_raise(shuffled_panel_df):
+    """A row-shift lag is meaningless with duplicate (id, date) keys."""
+    dup = pl.concat([shuffled_panel_df, shuffled_panel_df.head(1)])
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        lag_columns(dup, "date", "id", ["x"], 1, False, False, False)
+    ts = shuffled_panel_df.filter(pl.col("id") == 1).drop("id")
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        lag_columns(
+            pl.concat([ts, ts.head(1)]), "date", None, ["x"], 1, False, False, False
+        )
+
+
 # --- Tests for create_macro_firm_interactions (Eager) ---
 
 

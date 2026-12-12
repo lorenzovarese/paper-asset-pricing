@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 import yaml
 from pydantic import (
@@ -353,8 +354,15 @@ def load_config(config_path: Union[str, Path]) -> ModelsConfig:
         )
 
     try:
-        return ModelsConfig(**raw_config)
+        config = ModelsConfig(**raw_config)
     except ValidationError as e:
         raise ValueError(
             f"Configuration schema validation failed for {config_path}:\n{e}"
         ) from e
+
+    if config.input_data.risk_free_rate_col is not None:
+        logging.getLogger(__name__).warning(
+            "input_data.risk_free_rate_col is deprecated and unused; remove it from the config."
+        )
+
+    return config

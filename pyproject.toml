@@ -20,11 +20,11 @@ paper-asset-pricing = { workspace = true }
 [dependency-groups]
 dev = [
   "pandas-stubs>=2.2.3.250308",
-  "pre-commit>=4.2.0",
+  "pre-commit>=4.7.0",
   "pytest>=8.3.5",
   "pytest-cov>=6.1.1",
   "pyupgrade>=3.20.0",
-  "ruff>=0.11.11",
+  "ruff==0.17.7",
   "setuptools>=80.8.0",
   "twine>=6.1.0",
 ]

@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from unittest.mock import patch, MagicMock
@@ -188,6 +190,35 @@ def test_get_all_data_columns_and_months(
     assert columns == ["date", "id", "feature", "ret"]
     assert len(months) == 12
     assert mock_scan.call_count == 2  # For 2020 and 2021 files
+
+
+def test_get_all_data_columns_and_months_non_splitted(
+    sample_models_config_dict, mock_project_root
+):
+    """Non-splitted data: reading the columns emits no PerformanceWarning."""
+    sample_models_config_dict["input_data"]["splitted"] = "none"
+    config = ModelsConfig.model_validate(sample_models_config_dict)
+    manager = ModelManager(config)
+    manager._project_root = mock_project_root
+
+    data_path = mock_project_root / "data" / "processed" / "test_data.parquet"
+    pl.DataFrame(
+        {
+            "date": pl.date_range(
+                datetime(2020, 1, 1), datetime(2020, 12, 31), "1mo", eager=True
+            ),
+            "id": range(12),
+            "feature": range(12),
+            "ret": np.random.rand(12),
+        }
+    ).write_parquet(data_path)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pl.exceptions.PerformanceWarning)
+        columns, months = manager._get_all_data_columns_and_months()
+
+    assert columns == ["date", "id", "feature", "ret"]
+    assert len(months) == 12
 
 
 def test_resolve_feature_columns(sample_models_config_dict):

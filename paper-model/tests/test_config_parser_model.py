@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 import yaml
 from paper_model.config_parser import (  # type: ignore
@@ -116,12 +118,27 @@ def test_unknown_key_raises(tmp_path):
         load_config(path)
 
 
-def test_deprecated_risk_free_rate_col_still_accepted(tmp_path):
+def test_deprecated_risk_free_rate_col_still_accepted(tmp_path, caplog):
     cfg = yaml.safe_load(make_minimal_config(tmp_path).read_text())
     cfg["input_data"]["risk_free_rate_col"] = "rf"
     path = tmp_path / "models-config.yaml"
     path.write_text(yaml.dump(cfg))
-    assert load_config(path).input_data.risk_free_rate_col == "rf"
+    loaded = load_config(path)
+    assert loaded.input_data.risk_free_rate_col == "rf"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "risk_free_rate_col is deprecated and unused" in warnings[0].message
+
+
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_no_warning_when_risk_free_rate_col_is_not_set(tmp_path, caplog, explicit_null):
+    path = make_minimal_config(tmp_path)
+    if explicit_null:
+        cfg = yaml.safe_load(path.read_text())
+        cfg["input_data"]["risk_free_rate_col"] = None
+        path.write_text(yaml.dump(cfg))
+    assert load_config(path).input_data.risk_free_rate_col is None
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def test_step_smaller_than_testing_raises(tmp_path):

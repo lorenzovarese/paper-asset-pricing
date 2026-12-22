@@ -178,7 +178,7 @@ class ModelManager:
                 raise FileNotFoundError(f"Data file {file_path} not found.")
 
             scan = pl.scan_parquet(file_path)
-            all_columns = scan.columns
+            all_columns = scan.collect_schema().names()
             all_months.update(
                 scan.select(pl.col(input_conf.date_column).dt.truncate("1mo"))
                 .unique()
